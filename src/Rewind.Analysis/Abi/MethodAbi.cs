@@ -66,9 +66,71 @@ public abstract class CallingConvention
     /// Calling convention of a method, optionally with generic arguments substituted (pass empty arrays for the
     /// open definition).
     /// </summary>
-    public abstract MethodAbi For(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs);
+    public MethodAbi For(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
+    {
+        if (classArgs.Length == 0 && methodArgs.Length == 0)
+        {
+            if (!_plain.TryGetValue(method, out MethodAbi? plain)) _plain[method] = plain = Compute(method, classArgs, methodArgs);
+            return plain;
+        }
+        if (_instantiated.TryGetValue(new Instantiation(method, classArgs, methodArgs), out MethodAbi? known)) return known;
+        known = Compute(method, classArgs, methodArgs);
+        // (Copies of the arrays: the key must not change with whatever the caller does with its own later.)
+        _instantiated[new Instantiation(method, (TypeSig[])classArgs.Clone(), (TypeSig[])methodArgs.Clone())] = known;
+        return known;
+    }
 
-    public MethodAbi For(MethodInst inst) => For(inst.Method, inst.ClassArguments, inst.MethodArguments);
+    public MethodAbi For(MethodInst inst)
+    {
+        if (!_insts.TryGetValue(inst, out MethodAbi? known)) _insts[inst] = known = For(inst.Method, inst.ClassArguments, inst.MethodArguments);
+        return known;
+    }
+
+    /// <summary>
+    /// The convention as <see cref="For(MethodDef, TypeSig[], TypeSig[])"/> gives it, kept by the method and the
+    /// names of the type arguments: what was given once for them is given every time after.
+    /// </summary>
+    protected abstract MethodAbi Compute(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs);
+
+    // What Compute gave, found again by the very objects it was asked with - the method, each type argument, the
+    // instantiation - instead of by a text made of the type arguments' names. That text was made at every call of
+    // every method a call site may be to (every instantiation that shares the code), only to find what was there
+    // already. Each entry holds the object Compute gave for those objects, which is what it gives again for them
+    // (the same objects have the same names), so what For gives is the same object as before.
+    private readonly Dictionary<MethodDef, MethodAbi> _plain = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<MethodInst, MethodAbi> _insts = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Instantiation, MethodAbi> _instantiated = [];
+
+    /// <summary>A method with its type arguments, equal to another with the same method and the same type argument objects.</summary>
+    private readonly struct Instantiation(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs) : IEquatable<Instantiation>
+    {
+        private readonly MethodDef _method = method;
+        private readonly TypeSig[] _classArgs = classArgs, _methodArgs = methodArgs;
+
+        public bool Equals(Instantiation other) =>
+            ReferenceEquals(_method, other._method) && Same(_classArgs, other._classArgs) && Same(_methodArgs, other._methodArgs);
+
+        private static bool Same(TypeSig[] a, TypeSig[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (!ReferenceEquals(a[i], b[i]))
+                    return false;
+            return true;
+        }
+
+        public override bool Equals(object? obj) => obj is Instantiation other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_method));
+            hash.Add(_classArgs.Length);
+            foreach (TypeSig a in _classArgs) hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(a));
+            foreach (TypeSig a in _methodArgs) hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(a));
+            return hash.ToHashCode();
+        }
+    }
 
     /// <summary>The convention for code of this image's machine.</summary>
     public static CallingConvention Of(Il2CppModel model, LayoutCalculator layouts) =>
@@ -112,11 +174,7 @@ public sealed class Win64Abi(Il2CppModel model, LayoutCalculator layouts) : Call
         return IsRegisterSized(size) ? (PassKind.Integer, false, size, known) : (PassKind.Indirect, false, size, known);
     }
 
-    /// <summary>
-    /// Calling convention of a method, optionally with generic arguments substituted (pass empty arrays for the
-    /// open definition).
-    /// </summary>
-    public override MethodAbi For(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
+    protected override MethodAbi Compute(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
     {
         string key = classArgs.Length == 0 && methodArgs.Length == 0
             ? ""
@@ -240,7 +298,7 @@ public sealed class Aapcs64Abi(Il2CppModel model, LayoutCalculator layouts) : Ca
         return (count, isDouble.Value);
     }
 
-    public override MethodAbi For(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
+    protected override MethodAbi Compute(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
     {
         string key = classArgs.Length == 0 && methodArgs.Length == 0
             ? ""

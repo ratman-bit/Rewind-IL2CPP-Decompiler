@@ -514,7 +514,9 @@ public sealed partial class HirBuilder
             {
                 // The address of a class's static data is the address of its first static field.
                 TypeDef? owner = statics.Type.Definition;
-                FieldDef? first = owner?.Fields.FirstOrDefault(f => f.IsStatic && !f.IsLiteral && f.Offset == 0);
+                FieldDef? first = statics.Thread
+                    ? owner?.Fields.FirstOrDefault(f => f.IsThreadStatic)
+                    : owner?.Fields.FirstOrDefault(f => f.IsStatic && !f.IsLiteral && f.Offset == 0);
                 if (first == null) return null;
                 TypeSig fieldType = statics.Type is GenericInstSig generic ? _m.Sigs.Substitute(first.Type, generic.Arguments, []) : first.Type;
                 return new HField { Object = null, Field = first, DeclaringType = statics.Type, Type = fieldType };
@@ -2203,6 +2205,7 @@ public sealed partial class HirBuilder
 
     private static readonly bool NoPInvokeChoices = Environment.GetEnvironmentVariable("REWIND_NO_PINVOKE_CHOICES") != null;
     private static readonly bool NoPInvokeStubs = Environment.GetEnvironmentVariable("REWIND_NO_PINVOKE_STUBS") != null;
+    private static readonly bool NoThreadStatics = Environment.GetEnvironmentVariable("REWIND_NO_THREAD_STATICS") != null;
 
     /// <summary>Whether two methods take and return the same types (by name, across assemblies).</summary>
     private static bool SameSignature(MethodDef a, MethodDef b) =>
@@ -2448,6 +2451,15 @@ public sealed partial class HirBuilder
                 if (a0 == null || result == null) break;
                 _sem[result] = new SUnboxed(a0);
                 return;
+            case HelperKind.ThreadStaticData:
+            {
+                // The calling thread's block of the class's [ThreadStatic] fields: a read or write at an offset
+                // of it is the field there. (The call does nothing else; unused, it is nothing.)
+                if (NoThreadStatics || tail || a0 == null || EvalKlass(a0) is not { } owner) break;
+                if (_p.Layouts.ThreadStatics(owner).Count == 0) break;
+                if (result != null) _sem[result] = new SStatics(owner, thread: true);
+                return;
+            }
             case HelperKind.ArraySetAt or HelperKind.ArrayGetAt or HelperKind.ArrayGetAddressAt:
             {
                 // An array's own accessors (GetAt, SetAt, GetAddressAt: the bounds check, then the element),

@@ -1786,7 +1786,7 @@ public sealed partial class HirBuilder
             case SStatics st:
             {
                 if (a.Index != null) return new PUnknown("indexed static access");
-                foreach (FieldSlot kept in _p.Layouts.Statics(st.Type))
+                foreach (FieldSlot kept in st.Thread ? _p.Layouts.ThreadStatics(st.Type) : _p.Layouts.Statics(st.Type))
                 {
                     TypeSig ft = kept.Type;
                     int fs = kept.Size;

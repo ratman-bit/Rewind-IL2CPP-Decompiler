@@ -1588,7 +1588,7 @@ public sealed partial class HirBuilder
                   Peek(address.In[0]) is SKlass klass ? new SStatics(klass.Type) : null;
             if (s is not SStatics statics) return null;
             if (found == null) found = statics;
-            else if (found.Type.Key != statics.Type.Key) return null;
+            else if (found.Type.Key != statics.Type.Key || found.Thread != statics.Thread) return null;
         }
         return found;
     }

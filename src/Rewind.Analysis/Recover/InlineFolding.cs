@@ -2163,7 +2163,19 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
     /// </summary>
     private static List<(HBlock Block, int Index)>? RunFrom(HBlock block, int index)
     {
-        var run = new List<(HBlock, int)>();
+        // (Counted first, then filled: most runs looked at are too long to be one - a large block, looked at from
+        // each of its statements in turn - and those need no list.)
+        int length = RunInto(block, index, null);
+        if (length < 0) return null;
+        var run = new List<(HBlock Block, int Index)>(length);
+        RunInto(block, index, run);
+        return run;
+    }
+
+    /// <summary>The statements of the run from a position into <paramref name="into"/> (when given): how many, or -1 when there is no run.</summary>
+    private static int RunInto(HBlock block, int index, List<(HBlock Block, int Index)>? into)
+    {
+        int count = 0;
         int scope = block.Scope;
         for (int hops = 0; hops < 64; hops++)
         {
@@ -2178,13 +2190,14 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                     jumped = true;
                     break;
                 }
-                run.Add((block, i));
-                if (s is HJump or HBranch or HSwitch or HReturn or HThrow or HEndFinally) return run;
-                if (run.Count > 240) return null;
+                into?.Add((block, i));
+                count++;
+                if (s is HJump or HBranch or HSwitch or HReturn or HThrow or HEndFinally) return count;
+                if (count > 240) return -1;
             }
-            if (!jumped) return null;
+            if (!jumped) return -1;
         }
-        return null;
+        return -1;
     }
 
     /// <summary>The position control is at, past plain jumps.</summary>
@@ -2537,6 +2550,18 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
         public readonly List<(HBlock Block, int Index)> Kept = [];
         /// <summary>Whether a test of a parameter may be missing at the place, decided by a constant handed over.</summary>
         public bool Decides;
+        /// <summary>
+        /// The runs (RunFrom) worked out so far, by where they start: the same for every start position tried at
+        /// one place, as long as nothing there changes (see TryFoldFlow). Only read: never changed.
+        /// </summary>
+        public Dictionary<(HBlock Block, int Index), List<(HBlock Block, int Index)>?>? Runs;
+
+        private List<(HBlock Block, int Index)>? Run(HBlock block, int index)
+        {
+            if (Runs == null) return RunFrom(block, index);
+            if (!Runs.TryGetValue((block, index), out List<(HBlock Block, int Index)>? run)) Runs[(block, index)] = run = RunFrom(block, index);
+            return run;
+        }
 
         /// <summary>
         /// What the place has before its test that is not the method's: something of its own that the compiler
@@ -2640,7 +2665,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
         public bool Walk(HBlock methodBlock, int methodIndex, HBlock siteBlock, int siteIndex)
         {
             if (++_steps > 300 || siteBlock.Scope != scope) { if (TracedFlow != null) Console.Error.WriteLine("[inline]     steps or scope"); return false; }
-            List<(HBlock Block, int Index)>? method = RunFrom(methodBlock, methodIndex), site = RunFrom(siteBlock, siteIndex);
+            List<(HBlock Block, int Index)>? method = Run(methodBlock, methodIndex), site = Run(siteBlock, siteIndex);
             if (method == null || site == null) { if (TracedFlow != null) Console.Error.WriteLine($"[inline]     no run ({method == null}, {site == null})"); return false; }
             // Been here with the method at this point already (a loop, or two ways that meet): compared once.
             if (!_seen.Add((method[0].Block, method[0].Index, site[0].Block, site[0].Index))) return true;
@@ -3189,12 +3214,15 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                 foreach (HBlock p in leading)
                     if (p.Scope == block.Scope && !starts.Contains(p) && starts.Count < 16)
                         starts.Add(p);
+        // (What the runs of statements are, from wherever a comparison goes, does not change while nothing is folded:
+        // worked out once for all the start positions - and anew after Finish, which may have changed the method.)
+        var runs = new Dictionary<(HBlock Block, int Index), List<(HBlock Block, int Index)>?>();
         foreach (HBlock first in starts)
         {
             int from = ReferenceEquals(first, block) ? at : first.Statements.Count - 1;
             for (int start = from; start >= 0; start--)
             {
-                var match = new FlowMatch(new Unifier(this, template, first.Statements, counts), first.Scope) { Decides = _decided };
+                var match = new FlowMatch(new Unifier(this, template, first.Statements, counts), first.Scope) { Decides = _decided, Runs = runs };
                 if (Tracing(template.Method)) (match.TracedFlow, match.TracedSite) = (flow, method);
                 bool walked = match.Walk(flow.Blocks[0], 0, first, start);
                 _partly |= !walked && match.Position != 0;
@@ -3203,6 +3231,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                 if (!walked) continue;
                 if (!match.Used.Contains((block, at))) continue;
                 bool done = Finish(method, template, match, first, start);
+                runs.Clear();
                 if (Tracing(template.Method)) Console.Error.WriteLine($"[inline]   {(done ? "folded" : "not folded")}");
                 if (done) return true;
             }

@@ -650,6 +650,26 @@ public sealed partial class A64Lifter : IMachineLifter
             changed = false;
             foreach (Block b in _fn.Blocks)
             {
+                // A merge of one number, set anew on each way in (the same page named in two branches).
+                for (int p = b.Phis.Count - 1; p >= 0; p--)
+                {
+                    Node phi = b.Phis[p];
+                    Node? same = null;
+                    bool one = phi.In.Length != 0;
+                    for (int k = 0; k < phi.In.Length && one; k++)
+                    {
+                        if (replace.TryGetValue(phi.In[k], out Node? simpler)) phi.In[k] = simpler;
+                        Node input = phi.In[k];
+                        if (ReferenceEquals(input, phi)) continue;
+                        if (!input.IsConst || input.Type != phi.Type || (same != null && same.Imm != input.Imm)) one = false;
+                        else same ??= input;
+                    }
+                    if (!one || same == null) continue;
+                    replace[phi] = same;
+                    phi.Dead = true;
+                    b.Phis.RemoveAt(p);
+                    changed = true;
+                }
                 bool removed = false;
                 foreach (Node n in b.Nodes)
                 {

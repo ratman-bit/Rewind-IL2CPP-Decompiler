@@ -288,7 +288,14 @@ public sealed class A64Cfg
                 bound = (int)c.Imm + 1;
                 break;
             }
-            if (Writes(c, indexReg)) break;
+            if (!Writes(c, indexReg)) continue;
+            // "mov wI, wS" (the index widened to 64 bits for the table read): the bound was checked on wS.
+            if (c.Op == A64Op.Orr && c.Rn == A64Instruction.Zr && c.Amount == 0 && c.Rm < A64Instruction.Zr && c.Rm != indexReg)
+            {
+                indexReg = c.Rm;
+                continue;
+            }
+            break;
         }
         if (bound <= 0 || bound > 4096) return null;
 

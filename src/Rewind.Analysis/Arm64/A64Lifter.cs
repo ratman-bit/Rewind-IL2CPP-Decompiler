@@ -801,7 +801,11 @@ public sealed partial class A64Lifter : IMachineLifter
             return p;
         }
         bool any = returns == CallReturn.Unknown;
-        int ints = shape?.IntResults ?? 1, floats = shape?.FloatResults ?? 1;
+        // A call about which nothing is known here (through a pointer: a virtual method, a delegate; or of a
+        // function no table lists, which may turn out to be a method's private copy) may give a struct of up to
+        // four floats (a color, a vector): one in each of v0 to v3.
+        bool wideFloats = any && shape == null && !NoWideResults;
+        int ints = shape?.IntResults ?? 1, floats = shape?.FloatResults ?? (wideFloats ? 4 : 1);
         SetVar(0, any || returns == CallReturn.Integer ? Proj(CallResult.IntReturn, VT.I64) : _b.Undef(VT.I64));
         SetVar(1, ints >= 2 && returns == CallReturn.Integer ? Proj(CallResult.IntReturn2, VT.I64) : _b.Undef(VT.I64));
         for (int r = 2; r <= 18; r++) SetVar(r, _b.Undef(VT.I64));
@@ -825,6 +829,8 @@ public sealed partial class A64Lifter : IMachineLifter
         }
         SetVar(VarFlags, _b.Undef(VT.Flags));
     }
+
+    private static readonly bool NoWideResults = Environment.GetEnvironmentVariable("REWIND_NO_A64_WIDE_RESULTS") != null;
 
     private void EmitCall(in A64Instruction i, bool tail, bool noReturn)
     {

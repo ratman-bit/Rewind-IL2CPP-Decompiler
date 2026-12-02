@@ -1377,6 +1377,9 @@ public sealed class MethodPipeline
     /// argument but a leftover of earlier code - and as long as the call "uses" it, that leftover (a class
     /// pointer, a stack address, a merge of unrelated values) has to be explained for nothing.
     /// </summary>
+    /// <summary>For TrimCallArguments: the positions the candidates of a call target take (Unknown: one of them is not known).</summary>
+    private readonly Dictionary<ulong, (HashSet<int> Integer, HashSet<int> Floating, HashSet<ArgSlot> Exact, bool Unknown)> _takenAt = [];
+
     private bool TrimCallArguments(Function fn)
     {
         bool changed = false;
@@ -1387,24 +1390,30 @@ public sealed class MethodPipeline
                 if (info.Slots.Count != call.In.Length || call.In.Length == 0) continue;
                 CallTarget target = _program.Resolve(info.Target);
                 if (!target.IsManaged || target.Helper != null || target.Forwarded) continue;
-                var integer = new HashSet<int>();
-                var floating = new HashSet<int>();
-                var exact = new HashSet<ArgSlot>();
-                bool unknown = false;
-                void Consider(MethodAbi abi)
+                // (What the candidates take is the same at every call of the target: worked out once.)
+                if (!_takenAt.TryGetValue(info.Target, out var positions))
                 {
-                    if (!abi.Known)
+                    var ints = new HashSet<int>();
+                    var floats = new HashSet<int>();
+                    var slotsTaken = new HashSet<ArgSlot>();
+                    bool unknown = false;
+                    void Consider(MethodAbi abi)
                     {
-                        unknown = true;
-                        return;
+                        if (!abi.Known)
+                        {
+                            unknown = true;
+                            return;
+                        }
+                        // (Where integer and floating-point registers are counted apart, the slots each parameter takes.)
+                        if (!fn.Regs.SharedPositions && ProgramAnalysis.SlotsFrom(abi, fn.Regs).Slots is { } taken) slotsTaken.UnionWith(taken);
+                        foreach (AbiParam p in abi.Params) (p.Pass == PassKind.Float ? floats : ints).Add(p.Position);
                     }
-                    // (Where integer and floating-point registers are counted apart, the slots each parameter takes.)
-                    if (!fn.Regs.SharedPositions && ProgramAnalysis.SlotsFrom(abi, fn.Regs).Slots is { } taken) exact.UnionWith(taken);
-                    foreach (AbiParam p in abi.Params) (p.Pass == PassKind.Float ? floating : integer).Add(p.Position);
+                    foreach (MethodDef m in target.Methods) Consider(_program.Abi.For(m, [], []));
+                    foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst));
+                    _takenAt[info.Target] = positions = (ints, floats, slotsTaken, unknown);
                 }
-                foreach (MethodDef m in target.Methods) Consider(_program.Abi.For(m, [], []));
-                foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst));
-                if (unknown) continue;
+                if (positions.Unknown) continue;
+                (HashSet<int> integer, HashSet<int> floating, HashSet<ArgSlot> exact) = (positions.Integer, positions.Floating, positions.Exact);
 
                 var inputs = new List<Node>(call.In.Length);
                 var slots = new List<ArgSlot>(call.In.Length);

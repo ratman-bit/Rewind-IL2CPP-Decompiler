@@ -68,6 +68,8 @@ internal static class ConstructorInitializers
                     chained = !toBase;
                 }
             if (chained) continue;
+            // (Temporaries the compiler made for an initializer's value: put back into it first.)
+            if (at > 0 && !NoInitializerLocals && InlineLocals(c, at) is var inlined and > 0) at -= inlined;
             running.Add((c, at));
         }
         // Stores stand before an explicit call only; where one constructor has none, nothing was an initializer.
@@ -99,7 +101,8 @@ internal static class ConstructorInitializers
                     place = (property, null);
                 else if (declared is FieldDeclaration field && member is IField)
                     foreach (VariableInitializer variable in field.Variables)
-                        if (variable.Initializer == null && variable.GetSymbol() is IField stored && stored.MemberDefinition.MetadataToken == member.MemberDefinition.MetadataToken)
+                        if (variable.Initializer == null && (variable.GetSymbol() ?? (field.Variables.Count == 1 ? field.GetSymbol() : null)) is IField stored &&
+                            stored.MemberDefinition.MetadataToken == member.MemberDefinition.MetadataToken)
                             place = (field, variable);
                 if (place != null) break;
             }
@@ -143,6 +146,83 @@ internal static class ConstructorInitializers
         }
         return first.Length;
     }
+
+    private static readonly bool NoInitializerLocals = Environment.GetEnvironmentVariable("REWIND_NO_INITIALIZER_LOCALS") != null;
+
+    /// <summary>
+    /// "float x = Vector3.up.x; ...; field = new Vector3(0f - x, ...)": the compiler computed part of an
+    /// initializer into a temporary first, and an initializer cannot name a local. A local declared before the
+    /// explicit constructor call, with a value that could be an initializer, of exactly its own type, and read
+    /// once in all the constructor - in a store before the call - is that value, put where it is read. The order
+    /// things are evaluated in stays as it was: what stands between the declaration and the read gives constants
+    /// only (nothing there can see or change what the value reads), and the locals put into one statement are
+    /// read there in the order they were declared. Returns how many statements went.
+    /// </summary>
+    private static int InlineLocals(ConstructorDeclaration constructor, int callAt)
+    {
+        Statement[] statements = constructor.Body.Statements.ToArray();
+        int removed = 0;
+        // Declarations, nearest the call first: a later one may be read by nothing but stores, an earlier one by a later declaration.
+        for (int i = callAt - 1; i >= 0; i--)
+        {
+            if (statements[i] is not VariableDeclarationStatement { Variables.Count: 1 } declaration || declaration.Variables.Single() is not { Initializer: { } value } variable) continue;
+            if (!Plain(value)) continue;
+            IType? declared = (variable.Annotation<ILVariable>() ?? (variable.GetResolveResult() as ILVariableResolveResult)?.Variable)?.Type
+                              ?? declaration.Type.GetResolveResult()?.Type;
+            IType? given = value.GetResolveResult()?.Type;
+            if (declared == null || given == null || declared.Kind == TypeKind.Unknown || !declared.Equals(given)) continue;
+            string name = variable.Name;
+            var reads = constructor.Body.Descendants.OfType<IdentifierExpression>().Where(id => id.Identifier == name).ToList();
+            if (reads.Count != 1) continue;
+            IdentifierExpression read = reads[0];
+            // The statement the read is in: a store before the call, after the declaration.
+            Statement? at = read.Ancestors.OfType<Statement>().FirstOrDefault(s => s.Parent == constructor.Body);
+            int use = at == null ? -1 : Array.IndexOf(statements, at);
+            if (use <= i || use >= callAt || at is not ExpressionStatement { Expression: AssignmentExpression }) continue;
+            // Between them: constants only, or declarations put back already (gone from the body).
+            bool inert = true;
+            for (int k = i + 1; k < use && inert; k++)
+            {
+                if (statements[k].Parent == null) continue;
+                inert = statements[k] is ExpressionStatement { Expression: AssignmentExpression { Operator: AssignmentOperatorType.Assign, Right: var constant } } && Constant(constant);
+            }
+            if (!inert) continue;
+            // In the statement itself: no local declared before this one read ahead of it (it would now come after).
+            // In the statement itself: nothing evaluated before the read that could have an effect (a call, an
+            // object made, a member read - or a value put back before, which was computed after this one).
+            bool ordered = true;
+            var enclosing = new HashSet<AstNode>(read.Ancestors);
+            foreach (AstNode node in at.Descendants)
+            {
+                if (node == read) break;
+                if (node is not Expression || enclosing.Contains(node)) continue;
+                if (node is IdentifierExpression or PrimitiveExpression or BinaryOperatorExpression or UnaryOperatorExpression or ParenthesizedExpression
+                    or CastExpression or TypeReferenceExpression) continue;
+                ordered = false;
+                break;
+            }
+            if (!ordered) continue;
+            value.Remove();
+            read.ReplaceWith(value is PrimitiveExpression or IdentifierExpression or MemberReferenceExpression or InvocationExpression or ObjectCreateExpression
+                or ParenthesizedExpression or TypeOfExpression or DefaultValueExpression ? value : new ParenthesizedExpression(value));
+            declaration.Remove();
+            removed++;
+        }
+        return removed;
+    }
+
+    /// <summary>A value that is the same whenever it is computed and reads nothing: a literal, default, typeof, or a struct made of those.</summary>
+    private static bool Constant(Expression value) => value switch
+    {
+        PrimitiveExpression or NullReferenceExpression or DefaultValueExpression or TypeOfExpression => true,
+        UnaryOperatorExpression { Operator: UnaryOperatorType.Minus or UnaryOperatorType.Plus or UnaryOperatorType.Not or UnaryOperatorType.BitNot } u => Constant(u.Expression),
+        CastExpression c => Constant(c.Expression),
+        ParenthesizedExpression p => Constant(p.Expression),
+        BinaryOperatorExpression b => Constant(b.Left) && Constant(b.Right),
+        ObjectCreateExpression o when o.Initializer == null && o.GetResolveResult()?.Type is { IsReferenceType: false } && o.Arguments.All(Constant) => true,
+        MemberReferenceExpression m when m.GetResolveResult() is MemberResolveResult { Member: IField { IsConst: true } } => true,
+        _ => false,
+    };
 
     /// <summary>What an initializer can be: nothing in it names a parameter, a local or the object being made.</summary>
     private static bool Plain(Expression value)

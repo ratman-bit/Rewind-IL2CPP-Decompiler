@@ -148,6 +148,12 @@ public sealed partial class HirBuilder
                 HExpr a = Value(n.In[1]), b = Value(n.In[2]);
                 TypeSig? type = a.Type ?? b.Type;
                 if (a is HConst { Value: int or long } && b is not HConst && b.Type != null && !NoLowHalves) type = b.Type;
+                // A truth value on one side and a number computed from one on the other ("b ? n + 1 : n", where n
+                // started as a bool): the number. As a bool it would be cut back to 0 or 1 - in C#, not in IL.
+                if (!NoBoolCounts && IsBool(type) && IsBool(a.Type) != IsBool(b.Type) && (IsBool(a.Type) ? b : a) is var number &&
+                    number is not HConst { Value: 0 or 1 or 0L or 1L } && number.Type is PrimitiveSig && !IsFloat(number.Type) && !IsBool(number.Type) &&
+                    BitsOf(number.Type) is > 0 and <= 64)
+                    type = BitsOf(number.Type) <= 32 ? _int : number.Type;
                 if (type != null) { a = Coerce(a, type); b = Coerce(b, type); }
                 return new SVal(new HSelect(Condition(n.In[0]), a, b) { Type = type });
             }
@@ -447,6 +453,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoReferenceArithmetic = Environment.GetEnvironmentVariable("REWIND_NO_REFERENCE_ARITHMETIC") != null;
+    private static readonly bool NoBoolCounts = Environment.GetEnvironmentVariable("REWIND_NO_BOOL_COUNTS") != null;
     private static readonly bool NoObjectHash = Environment.GetEnvironmentVariable("REWIND_NO_OBJECT_HASH") != null;
     internal const string ReferenceArithmetic = "a reference used as a number";
 

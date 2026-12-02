@@ -1681,6 +1681,16 @@ public sealed partial class HirBuilder
                 // Uses translated from here on see the type; earlier ones need the second build.
                 if (_sem.TryGetValue(phi, out Sem? current) && current is SVal { Expr: HLocal local } && local.Type == null) local.Type = value.Type;
             }
+            // A merged truth value that is also given a number other than 0 or 1 is a number (a count that starts
+            // from a bool): as a bool, C# would cut it back to 0 or 1 at each assignment.
+            if (!NoBoolCountsMerged && IsBool(variable.Type) && value is not HConst { Value: 0 or 1 or 0L or 1L or bool } &&
+                value.Type is PrimitiveSig && !IsBool(value.Type) && !IsFloat(value.Type) && BitsOf(value.Type) is > 0 and <= 32)
+            {
+                variable.Type = _int;
+                PhiTypes[phi] = _int;
+                PhiTypesRefined = true;
+                if (_sem.TryGetValue(phi, out Sem? counted) && counted is SVal { Expr: HLocal countedLocal }) countedLocal.Type = _int;
+            }
             // A merged reference holds whatever any way in gives it, so its type must be one that every such
             // value fits: the nearest common base, not the type of whichever value came first. (A value the
             // code has checked to be of a class counts as that class.)
@@ -1723,6 +1733,7 @@ public sealed partial class HirBuilder
     private static readonly bool NoEarlyCopiedObjects = Environment.GetEnvironmentVariable("REWIND_NO_EARLY_COPIED_OBJECTS") != null;
     private static readonly bool NoClaimDominance = Environment.GetEnvironmentVariable("REWIND_NO_CLAIM_DOMINANCE") != null;
     private static readonly bool NoCopyProblemsOnPhi = Environment.GetEnvironmentVariable("REWIND_NO_COPY_PROBLEMS_ON_PHI") != null;
+    private static readonly bool NoBoolCountsMerged = Environment.GetEnvironmentVariable("REWIND_NO_BOOL_COUNTS") != null;
 
     private readonly Dictionary<HVar, Node> _phiOfVar = [];
     /// <summary>The nearest common type of the references each merged value was given in this build.</summary>

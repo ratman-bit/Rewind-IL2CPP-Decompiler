@@ -112,6 +112,52 @@ public sealed partial class A64Lifter
                     };
                 }
                 break;
+            case VecKind.SAbd or VecKind.UAbd:
+                for (int k = 0; k < count; k++)
+                {
+                    Node a = A(k), b = B(k);
+                    result[k] = _b.Select(_b.Cmp(kind == VecKind.SAbd ? Op.CmpLtS : Op.CmpLtU, a, b), _b.Sub(b, a), _b.Sub(a, b));
+                }
+                break;
+            case VecKind.Rev64:
+                for (int k = 0; k < count; k++) result[k] = A(k ^ 1);
+                break;
+            case VecKind.FCmEqZero or VecKind.FCmGtZero or VecKind.FCmGeZero or VecKind.FCmLeZero or VecKind.FCmLtZero:
+                for (int k = 0; k < count; k++)
+                {
+                    Node a = F(A(k)), zero = F(C(t, 0));
+                    result[k] = kind switch
+                    {
+                        VecKind.FCmEqZero => AllOnes(_b.Raw(Op.FCmpEq, VT.I1, a, zero), t),
+                        VecKind.FCmGtZero => AllOnes(_b.Raw(Op.FCmpLt, VT.I1, zero, a), t),
+                        VecKind.FCmGeZero => AllOnes(_b.Raw(Op.FCmpLe, VT.I1, zero, a), t),
+                        VecKind.FCmLeZero => AllOnes(_b.Raw(Op.FCmpLe, VT.I1, a, zero), t),
+                        _ => AllOnes(_b.Raw(Op.FCmpLt, VT.I1, a, zero), t),
+                    };
+                }
+                break;
+            case VecKind.FRint:
+            {
+                if (RoundingName((A64Rounding)i.Amount) is not { } rounding)
+                {
+                    Unknown(i, "VecOp FRint (" + (A64Rounding)i.Amount + ")");
+                    return;
+                }
+                for (int k = 0; k < count; k++) result[k] = Bits(Intrinsic("math." + rounding, ft, F(A(k))));
+                break;
+            }
+            case VecKind.FCvtn:
+            {
+                var narrowed = new Node[2];
+                for (int k = 0; k < 2; k++) narrowed[k] = Bits(_b.Raw(Op.FTrunc, VT.F32, AsF(Qword(i.Rn, k))));
+                if (!q)
+                {
+                    SetElems(i.Rd, 4, narrowed);
+                    return;
+                }
+                for (int k = 0; k < 2; k++) SetElem(i.Rd, 4, 2 + k, narrowed[k]);
+                return;
+            }
             case VecKind.Bsl or VecKind.Bit or VecKind.Bif:
                 for (int k = 0; k < (q ? 2 : 1); k++)
                 {

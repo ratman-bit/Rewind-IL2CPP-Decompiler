@@ -639,6 +639,33 @@ public static partial class A64Decoder
             if (i.FpSize == 0 && i.Op is not (A64Op.FMovToGpHigh or A64Op.FMovFromGpHigh)) i.Op = A64Op.Invalid;
             return true;
         }
+        if (!Bit(w, 21) && Bits(w, 30, 29) == 0)
+        {
+            // conversion between floating point and fixed point: the integer is the value times 2^Amount
+            uint rmode = Bits(w, 20, 19), opcode = Bits(w, 18, 16), scale = Bits(w, 15, 10);
+            bool wide = Bit(w, 31);
+            byte fp = FpSizeOf(ptype);
+            if (fp is 0 or 2 || (!wide && scale < 32)) return false;
+            A64Op op;
+            bool signed;
+            switch (rmode, opcode)
+            {
+                case (0, 2): (op, signed) = (A64Op.Scvtf, true); break;
+                case (0, 3): (op, signed) = (A64Op.Ucvtf, false); break;
+                case (3, 0): (op, signed) = (A64Op.FCvtToInt, true); break;
+                case (3, 1): (op, signed) = (A64Op.FCvtToInt, false); break;
+                default: return false;
+            }
+            i.Op = op;
+            i.Signed = signed;
+            i.Is64 = wide;
+            i.FpSize = fp;
+            i.Rd = (byte)Bits(w, 4, 0);
+            i.Rn = (byte)Bits(w, 9, 5);
+            i.Amount = (byte)(64 - scale);
+            if (op == A64Op.FCvtToInt) i.Imm = (long)A64Rounding.Zero;
+            return true;
+        }
         if (Bit(w, 31) || Bit(w, 29) || !Bit(w, 21)) return false;
         i.FpSize = FpSizeOf(ptype);
         if (i.FpSize == 0) return false;

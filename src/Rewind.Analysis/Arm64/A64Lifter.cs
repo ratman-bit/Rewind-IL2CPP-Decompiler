@@ -1350,13 +1350,19 @@ public sealed partial class A64Lifter : IMachineLifter
             {
                 if (i.FpSize == 2) Unknown(i, i.Op + " (half)");
                 Node a = R(i.Rn, i.Is64);
-                SetFp(i.Rd, _b.Raw(i.Op == A64Op.Scvtf ? Op.SIntToF : Op.UIntToF, FpType(i.FpSize), a));
+                Node converted = _b.Raw(i.Op == A64Op.Scvtf ? Op.SIntToF : Op.UIntToF, FpType(i.FpSize), a);
+                // A fixed-point number (Amount fraction bits): the integer divided by that power of two, which
+                // as a multiplication loses nothing (it only changes the exponent).
+                if (i.Amount != 0) converted = _b.Raw(Op.FMul, converted.Type, converted, PowerOfTwo(-i.Amount, i.FpSize));
+                SetFp(i.Rd, converted);
                 return;
             }
             case A64Op.FCvtToInt:
             {
                 if (i.FpSize == 2) Unknown(i, "FCvtToInt (half)");
                 Node a = Fp(i.Rn, i.FpSize);
+                // To a fixed-point number (Amount fraction bits): the value times that power of two, converted.
+                if (i.Amount != 0) a = _b.Raw(Op.FMul, a.Type, a, PowerOfTwo(i.Amount, i.FpSize));
                 // Converting with a rounding of its own: rounding to an integral value first, then the conversion.
                 if ((A64Rounding)i.Imm != A64Rounding.Zero)
                 {
@@ -1530,6 +1536,11 @@ public sealed partial class A64Lifter : IMachineLifter
     /// halves to even (Math.Round, and what the current mode is in managed code). Halves away from zero has no
     /// one-argument method.
     /// </summary>
+    /// <summary>2 to the power <paramref name="exponent"/> as a float or double constant.</summary>
+    private Node PowerOfTwo(int exponent, int fpSize) => fpSize == 8
+        ? _b.BitsToF(C(VT.I64, BitConverter.DoubleToInt64Bits(Math.ScaleB(1.0, exponent))))
+        : _b.BitsToF(C(VT.I32, BitConverter.SingleToInt32Bits(MathF.ScaleB(1f, exponent))));
+
     private static string? RoundingName(A64Rounding rounding) => rounding switch
     {
         A64Rounding.MinusInfinity => "Floor",

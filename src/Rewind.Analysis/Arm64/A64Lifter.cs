@@ -171,6 +171,7 @@ public sealed partial class A64Lifter : IMachineLifter
         foreach (Block block in _fn.Blocks) _ssa.Seal(block);
         SettleDeferredConditions();
         _ssa.Finish();
+        if (!NoRefold) RefoldConstants();
         return _fn;
     }
 
@@ -611,25 +612,78 @@ public sealed partial class A64Lifter : IMachineLifter
     {
         if (type == VT.I64 && address.Op == Op.Add && address.In[0] is { Op: Op.Param, Imm: VarTpidr } && address.In[1].IsConstValue(0x28))
             return C(VT.I64, StackGuard);
-        if (address.IsConst)
+        if (address.IsConst && ConstantData((ulong)address.Imm, type) is { } data) return data;
+        return _b.Load(address, type);
+    }
+
+    /// <summary>What a read of image data at a fixed address gives, when the data cannot change.</summary>
+    private Node? ConstantData(ulong va, VT type)
+    {
+        ImageSection? section = _image.SectionAt(va);
+        // (The GOT, through which position-independent code reaches the metadata, is constant once relocated.)
+        bool constant = section != null && !section.IsExecutable && (!section.IsWritable || (type == VT.I64 && _image.IsReadOnlyAfterLoad(va)));
+        if (!constant || !_image.IsMapped(va, type.Bytes())) return null;
+        long raw = type.Bytes() switch
         {
-            ulong va = (ulong)address.Imm;
-            ImageSection? section = _image.SectionAt(va);
-            // (The GOT, through which position-independent code reaches the metadata, is constant once relocated.)
-            bool constant = section != null && !section.IsExecutable && (!section.IsWritable || (type == VT.I64 && _image.IsReadOnlyAfterLoad(va)));
-            if (constant && _image.IsMapped(va, type.Bytes()))
+            1 => _image.U8(va),
+            2 => _image.U16(va),
+            4 => _image.U32(va),
+            _ => (long)_image.U64(va),
+        };
+        return _b.Const(type, raw);
+    }
+
+    private static readonly bool NoRefold = Environment.GetEnvironmentVariable("REWIND_NO_A64_REFOLD") != null;
+
+    /// <summary>
+    /// The builder folds "page + offset" and reads of constant data where it meets them. Inside a loop it meets
+    /// them too early: that the register still holds the page it was given before the loop is known only when the
+    /// merge at the loop's head is settled, last of all. The same folding once more, for what that left behind
+    /// (an address in two parts is no address to the passes that follow).
+    /// </summary>
+    private void RefoldConstants()
+    {
+        var replace = new Dictionary<Node, Node>();
+        bool changed = true;
+        for (int round = 0; changed && round < 8; round++)
+        {
+            changed = false;
+            foreach (Block b in _fn.Blocks)
             {
-                long raw = type.Bytes() switch
+                bool removed = false;
+                foreach (Node n in b.Nodes)
                 {
-                    1 => _image.U8(va),
-                    2 => _image.U16(va),
-                    4 => _image.U32(va),
-                    _ => (long)_image.U64(va),
-                };
-                return _b.Const(type, raw);
+                    if (n.Dead) continue;
+                    if (replace.Count != 0)
+                        for (int k = 0; k < n.In.Length; k++)
+                            if (replace.TryGetValue(n.In[k], out Node? simpler)) n.In[k] = simpler;
+                    Node? folded = n.Op switch
+                    {
+                        Op.Add when n.In[0].IsConst && n.In[1].IsConst => _b.Const(n.Type, n.In[0].Imm + n.In[1].Imm),
+                        Op.Load when n.In[0].IsConst && n.Type is VT.I8 or VT.I16 or VT.I32 or VT.I64 => ConstantData(n.In[0].UImm, n.Type),
+                        Op.ZExt when n.In[0].IsConst => _b.ZExt(n.In[0], n.Type),
+                        Op.SExt when n.In[0].IsConst => _b.SExt(n.In[0], n.Type),
+                        Op.Trunc when n.In[0].IsConst => _b.Trunc(n.In[0], n.Type),
+                        _ => null,
+                    };
+                    if (folded == null) continue;
+                    replace[n] = folded;
+                    n.Dead = true;
+                    removed = changed = true;
+                }
+                if (removed) b.Nodes.RemoveAll(n => n.Dead);
             }
         }
-        return _b.Load(address, type);
+        if (replace.Count == 0) return;
+        foreach (Block b in _fn.Blocks)
+        {
+            foreach (Node phi in b.Phis)
+                for (int k = 0; k < phi.In.Length; k++)
+                    if (replace.TryGetValue(phi.In[k], out Node? simpler)) phi.In[k] = simpler;
+            foreach (Node n in b.Nodes)
+                for (int k = 0; k < n.In.Length; k++)
+                    if (replace.TryGetValue(n.In[k], out Node? simpler)) n.In[k] = simpler;
+        }
     }
 
     private Node At(Node address, int offset) => offset == 0 ? address : _b.Add(address, C(VT.I64, offset));

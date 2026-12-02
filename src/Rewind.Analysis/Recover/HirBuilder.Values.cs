@@ -1105,8 +1105,24 @@ public sealed partial class HirBuilder
     /// </summary>
     private AddressParts Decompose(Node address)
     {
+        // (The lists are kept for the next address: it is split thousands of times a method. One taken while an
+        // outer split still uses its own - the values of its terms are looked at - is made anew.)
+        List<(Node Node, long Scale)> terms = _spareTerms ?? [];
+        Stack<(Node Node, long Scale)> pending = _sparePending ?? new();
+        (_spareTerms, _sparePending) = (null, null);
+        AddressParts parts = Decompose(address, terms, pending);
+        terms.Clear();
+        pending.Clear();
+        (_spareTerms, _sparePending) = (terms, pending);
+        return parts;
+    }
+
+    private List<(Node Node, long Scale)>? _spareTerms;
+    private Stack<(Node Node, long Scale)>? _sparePending;
+
+    private AddressParts Decompose(Node address, List<(Node Node, long Scale)> terms, Stack<(Node Node, long Scale)> pending)
+    {
         long offset = 0;
-        var terms = new List<(Node Node, long Scale)>();
         void Term(Node n, long scale)
         {
             for (int i = 0; i < terms.Count; i++)
@@ -1118,7 +1134,6 @@ public sealed partial class HirBuilder
             terms.Add((n, scale));
         }
 
-        var pending = new Stack<(Node Node, long Scale)>();
         pending.Push((address, 1));
         int budget = 96;
         while (pending.Count > 0)

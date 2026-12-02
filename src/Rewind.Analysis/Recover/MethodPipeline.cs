@@ -353,6 +353,19 @@ public sealed class MethodPipeline
         return false;
     }
 
+    // (Read once: Lift runs for every method many times over.)
+    private static readonly bool NoX64TryPrologues = Environment.GetEnvironmentVariable("REWIND_NO_X64_TRY_PROLOGUES") != null;
+    private static readonly bool NoTryPrologues = Environment.GetEnvironmentVariable("REWIND_NO_TRY_PROLOGUES") != null;
+    private static readonly bool NoConstantDivisions = Environment.GetEnvironmentVariable("REWIND_NO_CONSTANT_DIVISIONS") != null;
+    private static readonly bool NoArgTrim = Environment.GetEnvironmentVariable("REWIND_NO_ARG_TRIM") != null;
+    private static readonly bool NoLeftovers = Environment.GetEnvironmentVariable("REWIND_NO_LEFTOVERS") != null;
+    private static readonly bool NoBlockCopies = Environment.GetEnvironmentVariable("REWIND_NO_BLOCK_COPIES") != null;
+    private static readonly bool NoLeaveTargets = Environment.GetEnvironmentVariable("REWIND_NO_LEAVE_TARGETS") != null;
+    private static readonly bool NoExceptionStacks = Environment.GetEnvironmentVariable("REWIND_NO_EXCEPTION_STACKS") != null;
+    private static readonly bool NoParked = Environment.GetEnvironmentVariable("REWIND_NO_PARKED") != null;
+    private static readonly bool NoClassSplit = Environment.GetEnvironmentVariable("REWIND_NO_CLASS_SPLIT") != null;
+    private static readonly bool NoWidenedConstants = Environment.GetEnvironmentVariable("REWIND_NO_WIDENED_CONSTANTS") != null;
+
     public LiftedMethod Lift(MethodDef method, TypeSig[]? classArgs = null, TypeSig[]? methodArgs = null, ulong address = 0)
     {
         classArgs ??= [];
@@ -362,34 +375,34 @@ public sealed class MethodPipeline
         CheckShape(fn, "lifting");
         // (Only calls raise exceptions - with landing pads as with MSVC's funclets - so what a try statement stores
         // before its first call is stored before it.)
-        if ((!fn.Regs.SharedPositions || Environment.GetEnvironmentVariable("REWIND_NO_X64_TRY_PROLOGUES") == null) &&
-            Environment.GetEnvironmentVariable("REWIND_NO_TRY_PROLOGUES") == null) TryPrologues.Run(fn);
+        if ((!fn.Regs.SharedPositions || !NoX64TryPrologues) &&
+            !NoTryPrologues) TryPrologues.Run(fn);
         MathCalls.Run(fn, _program.Helpers);
         TrimReturns(fn, abi);
         NormalizeResult normalization = _normalizer.Run(fn);
         CheckShape(fn, "normalizing");
-        if (Environment.GetEnvironmentVariable("REWIND_NO_CONSTANT_DIVISIONS") == null && ConstantDivisions.Run(fn)) DeadCode.Run(fn);
-        if (Environment.GetEnvironmentVariable("REWIND_NO_ARG_TRIM") == null && TrimCallArguments(fn))
+        if (!NoConstantDivisions && ConstantDivisions.Run(fn)) DeadCode.Run(fn);
+        if (!NoArgTrim && TrimCallArguments(fn))
         {
             DeadCode.Run(fn);
             _normalizer.Cleanup(fn);
         }
-        if (Environment.GetEnvironmentVariable("REWIND_NO_LEFTOVERS") == null && UndefinedValues.Run(fn, Leftovers(fn, abi), deadArguments: !fn.Regs.SharedPositions))
+        if (!NoLeftovers && UndefinedValues.Run(fn, Leftovers(fn, abi), deadArguments: !fn.Regs.SharedPositions))
         {
             DeadCode.Run(fn);
             _normalizer.Cleanup(fn);
         }
-        if (Environment.GetEnvironmentVariable("REWIND_NO_BLOCK_COPIES") == null)
+        if (!NoBlockCopies)
         {
             if (BlockCopies.CollapseLoops(fn)) _normalizer.Cleanup(fn);
             if (BlockCopies.Extend(fn)) DeadCode.Run(fn);
             CheckShape(fn, "block copies");
         }
-        if (Environment.GetEnvironmentVariable("REWIND_NO_LEAVE_TARGETS") == null && LeaveTargets.Run(fn)) _normalizer.Cleanup(fn);
-        if (Environment.GetEnvironmentVariable("REWIND_NO_EXCEPTION_STACKS") == null && ExceptionStacks.Run(fn, _program.Helpers)) _normalizer.Cleanup(fn);
+        if (!NoLeaveTargets && LeaveTargets.Run(fn)) _normalizer.Cleanup(fn);
+        if (!NoExceptionStacks && ExceptionStacks.Run(fn, _program.Helpers)) _normalizer.Cleanup(fn);
         CheckShape(fn, "exception stacks");
         Dictionary<int, int> boxes = InPlaceBoxes(fn);
-        if (Environment.GetEnvironmentVariable("REWIND_NO_PARKED") == null && ParkedAddresses.Run(fn, (call, input) => EscapeExtent(call, input, fn, boxes)))
+        if (!NoParked && ParkedAddresses.Run(fn, (call, input) => EscapeExtent(call, input, fn, boxes)))
         {
             DeadCode.Run(fn);
             _normalizer.Cleanup(fn);
@@ -410,7 +423,7 @@ public sealed class MethodPipeline
         CheckShape(fn, "stack promotion");
         if (LoopValues.Run(fn, ArgumentBits)) _normalizer.Cleanup(fn);
         CheckShape(fn, "loop values");
-        if (Environment.GetEnvironmentVariable("REWIND_NO_CLASS_SPLIT") == null && ClassMerges.Run(fn, IsClassOrMethodSlot,
+        if (!NoClassSplit && ClassMerges.Run(fn, IsClassOrMethodSlot,
                 fn.Regs.SharedPositions ? null : slot => _program.Model.ResolveUsageSlot(slot) != null))
         {
             // The copies read their own slots now: those reads are the slots' values.
@@ -418,7 +431,7 @@ public sealed class MethodPipeline
             _normalizer.Cleanup(fn);
         }
         CheckShape(fn, "class merges");
-        if (Environment.GetEnvironmentVariable("REWIND_NO_WIDENED_CONSTANTS") == null) FoldWidenedConstants(fn);
+        if (!NoWidenedConstants) FoldWidenedConstants(fn);
         return new LiftedMethod
         {
             Method = method,

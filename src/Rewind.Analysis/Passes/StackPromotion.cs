@@ -24,6 +24,10 @@ public static class StackPromotion
     public const int NotTaken = int.MinValue;
     private static readonly bool KeepTopHalves = Environment.GetEnvironmentVariable("REWIND_NO_TOP_HALVES") != null;
     private static readonly bool NoEntryArguments = Environment.GetEnvironmentVariable("REWIND_NO_ENTRY_ARGUMENTS") != null;
+    private static readonly bool NoSmallArguments = Environment.GetEnvironmentVariable("REWIND_NO_SMALL_ARGUMENTS") != null;
+    private static readonly bool NoArgumentSlots = Environment.GetEnvironmentVariable("REWIND_NO_ARGUMENT_SLOTS") != null;
+    private static readonly bool NoSlotWebs = Environment.GetEnvironmentVariable("REWIND_NO_SLOT_WEBS") != null;
+    private static readonly bool NoFrameBound = Environment.GetEnvironmentVariable("REWIND_NO_FRAME_BOUND") != null;
 
     private readonly record struct Access(Node User, int Offset, int Size, bool IsStore);
 
@@ -145,7 +149,7 @@ public static class StackPromotion
     {
         var frameObjects = new List<FrameObject>();
         if (!fn.Params.TryGetValue(fn.Regs.StackPointer, out Node? sp0)) return frameObjects;
-        if (Environment.GetEnvironmentVariable("REWIND_NO_SMALL_ARGUMENTS") == null) ForwardSmallArguments(fn, sp0);
+        if (!NoSmallArguments) ForwardSmallArguments(fn, sp0);
 
         bool IsStackAddress(Node n, out int offset)
         {
@@ -188,7 +192,7 @@ public static class StackPromotion
         // The loads a call reads its stack-passed arguments with: they read what was stored for that call, just
         // before it. Nothing an exception could have left there is ever looked at through them.
         var argumentLoads = new HashSet<Node>();
-        if (afterException.Count != 0 && Environment.GetEnvironmentVariable("REWIND_NO_ARGUMENT_SLOTS") == null)
+        if (afterException.Count != 0 && !NoArgumentSlots)
             foreach (Block b in fn.Blocks)
                 foreach (Node n in b.Nodes)
                     if (!n.Dead && n.Op is Op.Call or Op.TailCall && n.Aux is CallInfo info)
@@ -234,7 +238,7 @@ public static class StackPromotion
             }
         }
         // Kept in memory for what an exception leaves there - as far as those uses go (see FreeOfExceptions).
-        bool noWebs = Environment.GetEnvironmentVariable("REWIND_NO_SLOT_WEBS") != null;
+        bool noWebs = NoSlotWebs;
         var keptForExceptions = new List<(int Offset, int Size)>();
         foreach (var (offset, size) in protectedStores)
             if (exceptionLoads.Any(l => l.Offset < offset + size && offset < l.Offset + l.Size))
@@ -354,7 +358,7 @@ public static class StackPromotion
         foreach (var (offset, extent) in escapes)
         {
             // A local lies below the return address (offset 0) and ends there at the latest.
-            bool below = offset < 0 && Environment.GetEnvironmentVariable("REWIND_NO_FRAME_BOUND") == null;
+            bool below = offset < 0 && !NoFrameBound;
             escaped.Add((offset, extent > 0 ? offset + extent : below ? 0 : int.MaxValue));
         }
 

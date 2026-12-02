@@ -136,8 +136,25 @@ public readonly record struct ArgSlot(ArgSlotKind Kind, int Index)
 
 public enum ArgSlotKind { Target, IntReg, FloatReg, Stack }
 
+/// <summary>
+/// The hash code of things told apart by identity alone (Node, Block, HVar, HBlock): a number fixed when the
+/// thing is made. Without one, each was given its identity hash the first time it went into a dictionary or a
+/// set, by the runtime's slow path - for every node of every method, every time a method is lifted. Nothing
+/// depends on what the numbers are: Dictionary and HashSet keep their entries in the order they were added,
+/// whatever their hash codes, and equality stays identity.
+/// </summary>
+public static class FixedHash
+{
+    [ThreadStatic] private static int t_last;
+
+    public static int Next() => t_last = unchecked(t_last + (int)0x9E3779B9);
+}
+
 public sealed class Node
 {
+    private readonly int _hash = FixedHash.Next();
+    public override int GetHashCode() => _hash;
+
     public int Id;
     public Op Op;
     public VT Type;
@@ -165,6 +182,9 @@ public sealed class Node
 
 public sealed class Block
 {
+    private readonly int _hash = FixedHash.Next();
+    public override int GetHashCode() => _hash;
+
     public int Id;
     public ulong Start, End;
     public List<Node> Phis = [];

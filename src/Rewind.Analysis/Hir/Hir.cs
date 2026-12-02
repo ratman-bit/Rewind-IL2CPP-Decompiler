@@ -8,6 +8,9 @@ namespace Rewind.Analysis.Hir;
 /// <summary>A local variable of the recovered method (also used for temporaries and merged values).</summary>
 public sealed class HVar
 {
+    private readonly int _hash = Rewind.Analysis.Ir.FixedHash.Next();
+    public override int GetHashCode() => _hash;
+
     public int Index;
     public TypeSig Type = null!;
     public string Name = "";
@@ -284,6 +287,9 @@ public sealed class HEndFinally : HStmt
 
 public sealed class HBlock
 {
+    private readonly int _hash = Rewind.Analysis.Ir.FixedHash.Next();
+    public override int GetHashCode() => _hash;
+
     public int Id;
     public List<HStmt> Statements = [];
     /// <summary>Where the block sits among the try regions: -1 outside all, 2r in region r's protected code, 2r+1 in its handler.</summary>

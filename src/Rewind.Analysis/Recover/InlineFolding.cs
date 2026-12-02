@@ -681,14 +681,74 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
     private sealed class Unifier
     {
         public HExpr? This;
-        public HExpr?[] Arguments;
+        public HExpr?[] Arguments => _arguments;
         /// <summary>The position (in the method's statements) each parameter's value was found at; -1 for "this".</summary>
-        public int[] BoundAt;
+        public int[] BoundAt => _boundAt;
         public int ThisAt = -1;
-        public Dictionary<HVar, HVar> Locals = [];
-        public HashSet<HVar> SiteLocals = [];
+        public Dictionary<HVar, HVar> Locals => _locals;
+        public HashSet<HVar> SiteLocals => _siteLocals;
         /// <summary>Statements of the block that only set a temporary whose value was looked through.</summary>
-        public HashSet<int> Consumed = [];
+        public HashSet<int> Consumed => _consumed;
+
+        // A copy is made for every statement a comparison tries, and most tries fail before they change anything:
+        // the copy shares what it was made from, and each side makes its own the first time it changes it (the
+        // properties above are for reading; changes go through the methods below). Nothing is ever taken out of
+        // these, so what is copied then is what was there when the copy was made, in the same order.
+        private HExpr?[] _arguments;
+        private int[] _boundAt;
+        private Dictionary<HVar, HVar> _locals;
+        private HashSet<HVar> _siteLocals;
+        private HashSet<int> _consumed;
+        private List<int> _order;
+        /// <summary>Which of the above are shared with a copy (see Shares).</summary>
+        private int _shared;
+
+        [Flags]
+        private enum Shares { Arguments = 1, BoundAt = 2, Locals = 4, SiteLocals = 8, Consumed = 16, Order = 32, All = 63 }
+
+        private bool Take(Shares part)
+        {
+            if ((_shared & (int)part) == 0) return false;
+            _shared &= ~(int)part;
+            return true;
+        }
+
+        /// <summary>Parameter <paramref name="index"/> stands for <paramref name="value"/>, found for the method's statement at <paramref name="at"/>.</summary>
+        public void Bind(int index, HExpr value, int at)
+        {
+            if (Take(Shares.Arguments)) _arguments = (HExpr?[])_arguments.Clone();
+            if (Take(Shares.BoundAt)) _boundAt = (int[])_boundAt.Clone();
+            _arguments[index] = value;
+            _boundAt[index] = at;
+        }
+
+        private void Consume(int statement)
+        {
+            if (Take(Shares.Consumed)) _consumed = [.. _consumed];
+            _consumed.Add(statement);
+        }
+
+        /// <summary>No statement of the block consumed (yet).</summary>
+        public void ClearConsumed()
+        {
+            if (Take(Shares.Consumed)) _consumed = [];
+            else _consumed.Clear();
+        }
+
+        private void Pair(HVar own, HVar site)
+        {
+            if (Take(Shares.SiteLocals)) _siteLocals = [.. _siteLocals];
+            if (Take(Shares.Locals)) _locals = new Dictionary<HVar, HVar>(_locals);
+            _siteLocals.Add(site);
+            _locals[own] = site;
+        }
+
+        private void Ordered(int parameter)
+        {
+            if (Take(Shares.Order)) _order = [.. _order];
+            _order.Add(parameter);
+        }
+
         /// <summary>The block the site statement being compared is in.</summary>
         public List<HStmt> Site;
         /// <summary>Variables of the place to be read as the value they were just given (see FlowMatch).</summary>
@@ -700,7 +760,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
         /// </summary>
         public bool Loose;
         public bool Working;
-        public List<int> Order = [];
+        public List<int> Order => _order;
         private readonly Counts _counts;
         public Counts Counted => _counts;
         private readonly MethodDef _method;
@@ -715,28 +775,44 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
             _owner = owner;
             _template = template;
             _method = template.Method;
-            Arguments = new HExpr?[_method.Parameters.Length];
-            BoundAt = new int[_method.Parameters.Length];
+            _arguments = new HExpr?[_method.Parameters.Length];
+            _boundAt = new int[_method.Parameters.Length];
+            _locals = [];
+            _siteLocals = [];
+            _consumed = [];
+            _order = [];
             Site = site;
             _counts = counts;
         }
 
-        public Unifier Clone() => new(_owner, _template, Site, _counts)
+        private Unifier(Unifier from)
         {
-            This = This,
-            ThisAt = ThisAt,
-            Arguments = (HExpr?[])Arguments.Clone(),
-            BoundAt = (int[])BoundAt.Clone(),
-            Locals = new Dictionary<HVar, HVar>(Locals),
-            SiteLocals = [.. SiteLocals],
-            Consumed = [.. Consumed],
-            Given = Given,
-            At = At,
-            Position = Position,
-            Loose = Loose,
-            Working = Working,
-            Order = [.. Order],
-        };
+            _owner = from._owner;
+            _template = from._template;
+            _method = from._method;
+            Site = from.Site;
+            _counts = from._counts;
+            This = from.This;
+            ThisAt = from.ThisAt;
+            _arguments = from._arguments;
+            _boundAt = from._boundAt;
+            _locals = from._locals;
+            _siteLocals = from._siteLocals;
+            _consumed = from._consumed;
+            _order = from._order;
+            _shared = (int)Shares.All;
+            Given = from.Given;
+            At = from.At;
+            Position = from.Position;
+            Loose = from.Loose;
+            Working = from.Working;
+        }
+
+        public Unifier Clone()
+        {
+            _shared = (int)Shares.All;
+            return new Unifier(this);
+        }
 
         public bool Statement(HStmt method, HStmt site)
         {
@@ -872,7 +948,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                 bool next = !NoKept;
                 for (int k = d + 1; k < At && next; k++) next = Consumed.Contains(k);
                 if (!next && ((NoKept && !Stable(definition.Value)) || !StructFolding.Movable(definition.Value, Site, d, At - 1, null))) return null;
-                Consumed.Add(d);
+                Consume(d);
                 return definition.Value;
             }
             return null;
@@ -912,16 +988,15 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                         if (!Loose) return false;
                         Working = true;
                     }
-                    Arguments[a.Index] = site;
-                    BoundAt[a.Index] = Position;
-                    Order.Add(a.Index);
+                    Bind(a.Index, site, Position);
+                    Ordered(a.Index);
                     return true;
                 case HLocal l:
                 {
                     if (site is not HLocal sl) return false;
                     if (Locals.TryGetValue(l.Variable, out HVar? mapped)) return ReferenceEquals(mapped, sl.Variable);
-                    if (!Types(l.Variable.Type, sl.Variable.Type) || !SiteLocals.Add(sl.Variable)) return false;
-                    Locals[l.Variable] = sl.Variable;
+                    if (!Types(l.Variable.Type, sl.Variable.Type) || SiteLocals.Contains(sl.Variable)) return false;
+                    Pair(l.Variable, sl.Variable);
                     return true;
                 }
             }
@@ -940,8 +1015,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
             {
                 if (Arguments[reference.Index] is { } known) return known is HAddressOf { Target: var place } && HirCleanup.Same(place, site);
                 if (site is not (HLocal or HArg or HField or HElement or HDeref) || !HirBuilder.IsPure(site)) return false;
-                Arguments[reference.Index] = new HAddressOf(site) { Type = referenceType };
-                BoundAt[reference.Index] = Position;
+                Bind(reference.Index, new HAddressOf(site) { Type = referenceType }, Position);
                 return true;
             }
             // The site may have the value in a temporary where the method has it written out.
@@ -2546,8 +2620,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                         _ => (object?)"struct",
                     };
                     if (zero is "struct") return false;
-                    U.Arguments[p] = new HConst(zero, type);
-                    U.BoundAt[p] = Position;
+                    U.Bind(p, new HConst(zero, type), Position);
                     return true;
                 default:
                     return false;
@@ -2560,7 +2633,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
             trial.Site = block.Statements;
             trial.At = at;
             trial.Position = Position;
-            trial.Consumed.Clear();
+            trial.ClearConsumed();
             return trial;
         }
 
@@ -2680,8 +2753,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                 if (value != null)
                 {
                     Unifier trial = U.Clone();
-                    trial.Arguments[parameter] = value;
-                    trial.BoundAt[parameter] = Position;
+                    trial.Bind(parameter, value, Position);
                     U = trial;
                 }
                 if (TracedFlow != null)
@@ -3068,7 +3140,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
     {
         trial.Site = handing.Block.Statements;
         trial.At = handing.Index;
-        trial.Consumed.Clear();
+        trial.ClearConsumed();
         trial.Given = handing.Given.Count != 0 ? handing.Given : null;
         bool same = trial.Expression(value, handing.Value);
         trial.Given = null;
@@ -3256,7 +3328,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                     Unifier trial = match.U.Clone();
                     trial.Site = next.Block.Statements;
                     trial.At = next.Index;
-                    trial.Consumed.Clear();
+                    trial.ClearConsumed();
                     if (!trial.Expression(match.Exits[0].Value, candidate)) continue;
                     foreach (int d in trial.Consumed) match.Used.Add((next.Block, d));
                     match.U = trial;
@@ -3281,7 +3353,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                         Unifier trial = match.U.Clone();
                         trial.Site = at.Block.Statements;
                         trial.At = at.Index;
-                        trial.Consumed.Clear();
+                        trial.ClearConsumed();
                         if (!trial.Expression(computed.Value, candidate)) continue;
                         bool all = true;
                         foreach (var other in match.Exits)
@@ -3321,7 +3393,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                     }
                     trial.Site = at.Block.Statements;
                     trial.At = at.Index;
-                    trial.Consumed.Clear();
+                    trial.ClearConsumed();
                     // A constant is what it is, however the place has it written ("true" as 1).
                     bool same = exit.Value is HConst { Value: var wanted } && given is HConst { Value: var had } && Integral(wanted) is { } a && Integral(had) is { } b
                         ? a == b

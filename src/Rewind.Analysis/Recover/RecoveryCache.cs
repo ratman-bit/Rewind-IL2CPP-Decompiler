@@ -49,6 +49,12 @@ internal sealed class RecoveryCache
     /// <summary>The method of a field's class that does nothing but read it, or write it (AccessorIndex); null: none.</summary>
     public readonly ConcurrentDictionary<FieldDef, MethodDef?> Getters = new(), Setters = new();
 
+    /// <summary>
+    /// The candidates for an accessor as AccessorIndex reads them (in KeptForAccessors): a method recovered with no
+    /// accessor to be asked for, if it was recovered completely as one block; null: not.
+    /// </summary>
+    public readonly ConcurrentDictionary<(MethodDef Method, MethodInst? Inst), HMethod?> AccessorBodies = new();
+
     /// <summary>REWIND_CHECK_KEPT: remember what is kept as text, to find out afterwards whether anything changed it.</summary>
     public static readonly bool Check = Environment.GetEnvironmentVariable("REWIND_CHECK_KEPT") != null;
 

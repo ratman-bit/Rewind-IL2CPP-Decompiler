@@ -46,6 +46,7 @@ internal static class Program
                 "generic-try" => GenericLab.Run(LoadModel(args[1]), args[2], args.Length > 3 && args[3] != "-" ? args[3] : null, args.Length > 4 && args[4] != "-" ? args[4] : null, args.Length > 5 ? int.Parse(args[5]) : 6),
                 "pinvoke" => LiftLab.PInvoke(LoadModel(args[1]), args[2]),
                 "pinvoke-check" => PInvokeCheck.Run(args[1], args[2]),
+                "il" => IlDump.Run(args[1], args[2], args[3]),
                 "cfg" => CfgProbe(LoadModel(args[1]), Convert.ToUInt64(args[2], 16)),
                 "marker-patterns" => LiftLab.MarkerPatterns(LoadModel(args[1]), args[2], args[3], args.Length > 4 ? args[4] : null),
                 "copy-check" => LiftLab.CopyCheck(LoadModel(args[1]), args[2], Convert.ToUInt64(args[3], 16), Convert.ToUInt64(args[4], 16)),

@@ -615,6 +615,9 @@ public sealed class MethodPipeline
         }
         StructFromParts.Run(result, this);
         WriteBacks.Run(result, _program);
+        // (Before accessors are put back: what the pasted-in code reads is still the field it is.)
+        ListAddFolding.Run(result);
+        ListClearFolding.Run(result);
         AccessorFolding.Run(result, _program);
         LibraryInternals.Run(result, _program);
         HiddenImplementations.Run(result, _program);

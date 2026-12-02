@@ -119,7 +119,7 @@ public sealed class ProgramAnalysis
         var bySlot = new Dictionary<ulong, PInvokeImport>();
         var byMethod = new Dictionary<MethodDef, PInvokeImport>();
         var shared = new HashSet<ulong>();
-        foreach (PInvokeImport import in PInvokeImports.Scan(Model, Helpers))
+        foreach (PInvokeImport import in PInvokeImports.Scan(Model, Helpers, Context))
         {
             byMethod[import.Method] = import;
             if (!bySlot.TryAdd(import.CacheSlot, import)) shared.Add(import.CacheSlot);
@@ -358,6 +358,25 @@ public sealed class ProgramAnalysis
             list.Add(method);
         }
         return result;
+    }
+
+    /// <summary>
+    /// The P/Invoke declarations the build links directly, each with the name of the function it is linked to:
+    /// the entry point its [DllImport] names (the metadata keeps only the method's own name, which need not be it).
+    /// </summary>
+    public IEnumerable<(MethodDef Method, string Symbol)> LinkedImports
+    {
+        get
+        {
+            if (Model.Image is not Rewind.Binary.ElfImage elf) yield break;
+            foreach (var (stub, declarations) in PInvokeStubs)
+            {
+                if (!elf.ImportStubs.TryGetValue(stub, out string? symbol) || symbol.Length == 0) continue;
+                int version = symbol.IndexOf('@');
+                if (version > 0) symbol = symbol[..version];
+                foreach (MethodDef declaration in declarations) yield return (declaration, symbol);
+            }
+        }
     }
 
     /// <summary>All P/Invoke declarations whose wrapper could be read.</summary>

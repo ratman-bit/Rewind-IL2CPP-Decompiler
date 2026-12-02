@@ -76,6 +76,7 @@ public static class Decompiler
         {
             sw.Restart();
             foreach (Rewind.Analysis.Runtime.PInvokeImport import in program.PInvokeDeclarations) emitter.SetImport(import);
+            foreach (var (declaration, symbol) in program.LinkedImports) emitter.SetEntryPoint(declaration, symbol);
             var bodies = new BodyEmitter(emitter, model) { RawAllocator = program.RawAllocator, TypeFromHandle = program.TypeFromHandle };
             bool genericBodies = Environment.GetEnvironmentVariable("REWIND_NO_GENERIC_BODIES") == null;
             bool genericGaps = Environment.GetEnvironmentVariable("REWIND_NO_GENERIC_GAPS") == null;

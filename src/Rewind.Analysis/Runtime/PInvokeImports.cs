@@ -18,19 +18,28 @@ public sealed record PInvokeImport(MethodDef Method, string Module, string Entry
     public const int CharSetAnsi = 0, CharSetUnicode = 1;
 }
 
-public static class PInvokeImports
+public static partial class PInvokeImports
 {
     /// <summary>Reads every P/Invoke declaration's wrapper. Declarations whose wrapper does not have the expected shape are left out.</summary>
-    public static List<PInvokeImport> Scan(Il2CppModel model, RuntimeHelpers helpers)
+    public static List<PInvokeImport> Scan(Il2CppModel model, RuntimeHelpers helpers, Rewind.Analysis.X64.ICodeContext? context = null)
     {
         var resolvers = new HashSet<ulong>(helpers.AddressesOf(HelperKind.ResolvePInvoke));
         var lastError = new HashSet<ulong>(helpers.AddressesOf(HelperKind.StoreLastError));
         var result = new List<PInvokeImport>();
-        if (resolvers.Count == 0) return result;
+        bool arm64 = model.Image.Arch == CpuArch.Arm64;
+        if (arm64 && context == null) return result;
+        var declarations = new List<MethodDef>();
         foreach (MethodDef method in model.Methods)
+            if ((method.Flags & MethodDef.PInvokeImpl) != 0 && method.Address != 0)
+                declarations.Add(method);
+        if (declarations.Count == 0) return result;
+        // (A library made from a build that imports nothing by name does not have the resolver.)
+        if (resolvers.Count == 0 && arm64 && ResolverByUse(context!, declarations) is not 0 and var byUse) resolvers.Add(byUse);
+        if (resolvers.Count == 0) return result;
+        foreach (MethodDef method in declarations)
         {
-            if ((method.Flags & MethodDef.PInvokeImpl) == 0 || method.Address == 0) continue;
-            if (Read(model.Image, method, resolvers, lastError) is { } import) result.Add(import);
+            PInvokeImport? import = arm64 ? ReadArm64(context!, method, resolvers, lastError) : Read(model.Image, method, resolvers, lastError);
+            if (import != null) result.Add(import);
         }
         return result;
     }

@@ -53,7 +53,7 @@ internal static class ListAddFolding
         return folded;
     }
 
-    private static Dictionary<HBlock, int> Predecessors(HMethod method)
+    internal static Dictionary<HBlock, int> Predecessors(HMethod method)
     {
         var count = new Dictionary<HBlock, int>();
         void Add(HBlock b) => count[b] = count.GetValueOrDefault(b) + 1;
@@ -73,10 +73,10 @@ internal static class ListAddFolding
         return count;
     }
 
-    private static bool IsListField(HExpr e, HExpr list, string name) =>
+    internal static bool IsListField(HExpr e, HExpr list, string name) =>
         e is HField { Field: { Name: var n } f, Object: { } owner } && n == name && IsList(f.DeclaringType) && HirCleanup.Same(owner, list);
 
-    private static bool IsList(TypeDef type) =>
+    internal static bool IsList(TypeDef type) =>
         type.Namespace == "System.Collections.Generic" && type.Name is "List" or "List`1" && type.GenericParameters.Length == 1 && type.DeclaringType == null;
 
     private static HExpr Strip(HExpr e) => e is HConv { Operand: var inner } ? Strip(inner) : e;
@@ -122,7 +122,7 @@ internal static class ListAddFolding
         {
             if (i == itemsAt || i == versionAt || i == countAt) continue;
             HStmt s = head.Statements[i];
-            if (s is not HAssign { Target: HLocal { Variable: var local } } assign || ConstructorFolding.Mentions(s, items!) || Mentions(assign.Value, list!) ||
+            if (s is not HAssign { Target: HLocal { Variable: var local } } assign || ConstructorFolding.Mentions(s, items!) || MentionsExpr(assign.Value, list!) ||
                 !Quiet(assign.Value) || (list is HLocal { Variable: var held } && ReferenceEquals(held, local)))
                 return false;
         }
@@ -215,7 +215,7 @@ internal static class ListAddFolding
     private static bool Settled(HExpr e) => e is HLocal or HArg or HConst;
 
     /// <summary>Computing it calls nothing and makes no object (the Add moves past it).</summary>
-    private static bool Quiet(HExpr e)
+    internal static bool Quiet(HExpr e)
     {
         bool quiet = true;
         FinallyFolding.Visit(e, x =>
@@ -225,7 +225,7 @@ internal static class ListAddFolding
         return quiet;
     }
 
-    private static bool Mentions(HExpr e, HExpr list)
+    internal static bool MentionsExpr(HExpr e, HExpr list)
     {
         bool found = false;
         FinallyFolding.Visit(e, x => { if (!found && HirCleanup.Same(x, list)) found = true; });

@@ -653,6 +653,82 @@ public sealed partial class HirBuilder
         return null;
     }
 
+    private static readonly bool NoRecoveredCopies = Environment.GetEnvironmentVariable("REWIND_NO_RECOVERED_COPIES") != null;
+
+    /// <summary>
+    /// A function that no table lists and no caller names, which recovers to the same statements as a listed
+    /// method when read as it: the compiler's private copy of that method (see ProgramAnalysis.CopyByRecovery).
+    /// Asked in the method a recovery was asked for only, as for copies a caller names.
+    /// </summary>
+    private CallTarget? RecoveredCopy(Node call, ulong address)
+    {
+        if (!_p.OwnTranslation || _p.Translations != 1) return null;
+        if (_p.CopyByRecovery(address) is not { } found) return null;
+        // The statements say what the function does, not on what: a method of another type with the same
+        // statements does the same to an object laid out the same. What the call hands over must be what the
+        // method takes, where its type is known - and an object a method is called on must be known to be one
+        // of the method's class (a call written on a guessed class would cast to it, and fail on any other).
+        var target = new CallTarget();
+        foreach (MethodDef m in found.Methods)
+            if (FitsCall(call, m, [], []))
+                target.Methods.Add(m);
+        foreach (MethodInst inst in found.Insts)
+            if (FitsCall(call, inst.Method, inst.ClassArguments, inst.MethodArguments))
+                target.Insts.Add(inst);
+        if (!target.IsManaged) return null;
+        string name = target.Methods.Count != 0 ? target.Methods[0].FullName : target.Insts[0].ToString() ?? "";
+        _h.Notes.Add($"call target 0x{address:X} recovers to the same statements as {name}: a private copy of it");
+        return target;
+    }
+
+    /// <summary>Whether what a call hands over is, as far as its types are known, what the method takes (see RecoveredCopy).</summary>
+    private bool FitsCall(Node call, MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
+    {
+        _peeking++;
+        try
+        {
+            MethodAbi abi = _p.Abi.For(method, classArgs, methodArgs);
+            foreach (AbiParam p in abi.Params)
+            {
+                if (p.Role is ParamRole.MethodInfo or ParamRole.ReturnBuffer || p.Pass == PassKind.Float || p.Type == null) continue;
+                if (IntAt(call, p.Position) is not { } node) continue;
+                Sem s = Eval(node);
+                TypeSig? actual = s switch
+                {
+                    SVal v => v.Type,
+                    SRef r => r.Type,
+                    SNewObject o => o.Type,
+                    SFrame f when _fakeBoxes.ContainsKey(f.Offset) => _object,
+                    SFrame f when _frameTypes.TryGetValue(f.Offset, out TypeSig? local) => local,
+                    SFrame f when p.Role == ParamRole.This && StoredStruct(f.Offset) is { } held => held,
+                    _ => null,
+                };
+                TypeSig expected = p.Type is ByRefSig byRef ? byRef.ElementType : p.Type;
+                bool receiver = p.Role == ParamRole.This;
+                if (actual == null)
+                {
+                    // (An object of unknown class: not known to be one of the method's.)
+                    if (receiver && IsReference(expected)) return false;
+                    continue;
+                }
+                if (actual is ByRefSig or PointerSig && s is SVal) continue; // an address: what it points at is not told here
+                if (ReferenceEquals(actual, expected) || actual.Key == expected.Key || SharesCode(actual, expected)) continue;
+                if (IsReference(actual) && IsReference(expected))
+                {
+                    if (IsAssignable(actual, expected)) continue;
+                    return false;
+                }
+                // A struct where another struct is taken, or a struct where an object is: not this method's.
+                if (receiver || IsStructType(actual) || IsStructType(expected)) return false;
+            }
+            return true;
+        }
+        finally
+        {
+            _peeking--;
+        }
+    }
+
     private static readonly bool NoNativeFloatArgs = Environment.GetEnvironmentVariable("REWIND_NO_NATIVE_FLOAT_ARGS") != null;
 
     /// <summary>
@@ -693,6 +769,7 @@ public sealed partial class HirBuilder
             return;
         }
         if (!target.IsManaged && target.Helper == null && !NoNamedCopies && NamedCopy(call, info.Target) is { } named) target = named;
+        if (!target.IsManaged && target.Helper == null && !NoRecoveredCopies && RecoveredCopy(call, info.Target) is { } same) target = same;
         if (target.IsManaged)
         {
             EmitManagedCall(call, target, tail);

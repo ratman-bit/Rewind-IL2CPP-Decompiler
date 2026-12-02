@@ -64,6 +64,8 @@ internal static class Program
                 "eh-stats" => EhLab.Stats(LoadModel(args[1]), args.Length > 2 ? args[2] : null),
                 "diff-exec" => DiffExec.Run(args[1], args[2], args[3], args.Length > 4 && args[4] != "-" ? args[4] : null, args.Length > 5 ? int.Parse(args[5]) : 60),
                 "nearest" => CodeLab.Nearest(LoadModel(args[1]), args[2], args[3..]),
+                "canonical" => CodeLab.Canonical(LoadModel(args[1]), args[2], args[3..]),
+                "a64" => A64Words(args[1..]),
                 "code" => CodeLab.Run(LoadModel(args[1]), args[2], args[3..]),
                 "sig-apply" => SigLab.Apply(args[1], LoadModel(args[2]), args.Length > 3 ? args[3] : null),
                 "sig-near" => SigLab.Near(args[1], LoadModel(args[2]), args[3..]),
@@ -128,6 +130,23 @@ internal static class Program
     }
 
     /// <summary>cfg &lt;input&gt; &lt;hex address&gt;: how the function at an address decodes (blocks, endings, problems).</summary>
+    /// <summary>a64 &lt;hex word&gt;... (or @file with one word a line): how the A64 decoder reads each instruction word.</summary>
+    private static int A64Words(string[] words)
+    {
+        IEnumerable<string> all = words.SelectMany(w => w.StartsWith('@') ? File.ReadLines(w[1..]) : [w]);
+        foreach (string text in all)
+        {
+            if (text.Trim().Length == 0) continue;
+            uint word = Convert.ToUInt32(text.Trim(), 16);
+            Rewind.Analysis.Arm64.A64Instruction i = Rewind.Analysis.Arm64.A64Decoder.Decode(word, 0);
+            string detail = i.Op == Rewind.Analysis.Arm64.A64Op.VecOp
+                ? $" {(Rewind.Analysis.Arm64.VecKind)i.Imm} elem {i.ElemSize}{((i.Imm2 & 1) != 0 ? " q" : "")}{((i.Imm2 & 2) != 0 ? " scalar" : "")} amount {i.Amount}"
+                : "";
+            Console.WriteLine($"{word:X8}\t{Rewind.Analysis.Arm64.A64Format.Describe(i)}{detail}");
+        }
+        return 0;
+    }
+
     private static int CfgProbe(Rewind.Model.Il2CppModel model, ulong address)
     {
         var context = new Rewind.Analysis.ModelCodeContext(model);

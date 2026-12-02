@@ -44,6 +44,20 @@ internal static class CodeLab
         return 0;
     }
 
+    /// <summary>canonical &lt;input&gt; &lt;symbols|sig&gt; &lt;address&gt;...: each function's lifted code in the form copies are compared in, one node a line.</summary>
+    public static int Canonical(Il2CppModel model, string symbolsPath, string[] addresses)
+    {
+        ProgramAnalysis program = LiftLab.MakeProgram(model, symbolsPath);
+        foreach (string text in addresses)
+        {
+            ulong address = Convert.ToUInt64(text.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? text[2..] : text, 16);
+            Console.WriteLine($"=== 0x{address:X} {Describe(program, address)}");
+            string? canonical = Rewind.Analysis.Runtime.NearCopyFinder.Canonical(program, address);
+            Console.WriteLine(canonical == null ? "(none)" : canonical.Replace(";", ";" + Environment.NewLine).Replace("|", "|" + Environment.NewLine));
+        }
+        return 0;
+    }
+
     public static int Run(Il2CppModel model, string symbolsPath, string[] addresses)
     {
         ProgramAnalysis program = LiftLab.MakeProgram(model, symbolsPath);

@@ -23,13 +23,72 @@ namespace Rewind.Analysis.Runtime;
 /// argument it never reads, which moves the ones after it to other registers; that shows here, and such a
 /// function is left alone.</item>
 /// </list>
+/// A function that refers to too little for that (one class, or none: "v.normalized", "Vector3.SignedAngle") is
+/// a method's copy when its lifted code is that method's, node for node - the same values computed the same way,
+/// the same constants, the same calls (an unknown function at the same address), the same flow. The methods it
+/// is compared with are those that refer to the same and are about as long, the nearest in length first.
 /// AArch64 only: MSVC pastes these copies in or keeps them identical.
 /// </summary>
 public static class NearCopyFinder
 {
-    private sealed record Print(string Key, int Instructions, int Slots);
+    /// <param name="Accesses">The memory accesses through registers that hold an object or a block of fields: size and offset of each, sorted.</param>
+    private sealed record Print(string Key, int Instructions, int Slots, bool Weak, long[] Accesses);
 
-    public static Dictionary<ulong, List<ulong>> Find(ProgramAnalysis program)
+    private readonly record struct Listed(ulong Address, int Instructions, long[] Accesses);
+
+    /// <summary>
+    /// The methods a function is compared with, most alike first. <see cref="Groups"/> numbers them by what they
+    /// read and write (methods with the same statements are in one group); <see cref="Complete"/> says that no
+    /// method that refers to the same and is about as long was left out for want of room.
+    /// </summary>
+    public sealed record Candidates(ulong[] Addresses, int[] Groups, bool Complete);
+
+    private static Candidates Compared(List<Listed> alike, Print print)
+    {
+        var ordered = alike.Where(a => Math.Abs(a.Instructions - print.Instructions) * 5 <= Math.Max(a.Instructions, print.Instructions))
+            .OrderByDescending(a => Alike(a.Accesses, print.Accesses)).ThenBy(a => Math.Abs(a.Instructions - print.Instructions)).ThenBy(a => a.Address)
+            .DistinctBy(a => a.Address).ToList();
+        var taken = ordered.Take(MostAlikeWeak).ToList();
+        var groups = new int[taken.Count];
+        for (int k = 0; k < taken.Count; k++)
+        {
+            groups[k] = k;
+            for (int earlier = 0; earlier < k; earlier++)
+                if (taken[earlier].Accesses.AsSpan().SequenceEqual(taken[k].Accesses))
+                {
+                    groups[k] = groups[earlier];
+                    break;
+                }
+        }
+        return new Candidates(taken.Select(a => a.Address).ToArray(), groups, ordered.Count <= MostAlikeWeak);
+    }
+
+    /// <summary>How much two functions' memory accesses have in common (0 to 1): the copy of a method reads and writes the same fields.</summary>
+    private static double Alike(long[] a, long[] b)
+    {
+        if (a.Length == 0 && b.Length == 0) return 1;
+        int i = 0, j = 0, common = 0;
+        while (i < a.Length && j < b.Length)
+        {
+            if (a[i] == b[j]) { common++; i++; j++; }
+            else if (a[i] < b[j]) i++;
+            else j++;
+        }
+        return (double)common / Math.Max(a.Length, b.Length);
+    }
+
+    /// <summary>The methods to compare a function with: about as long, those whose memory accesses are most like its own first.</summary>
+    private static List<ulong> Nearest(List<Listed> alike, Print print) =>
+        alike.Where(a => Math.Abs(a.Instructions - print.Instructions) * 5 <= Math.Max(a.Instructions, print.Instructions))
+            .OrderByDescending(a => Alike(a.Accesses, print.Accesses)).ThenBy(a => Math.Abs(a.Instructions - print.Instructions)).ThenBy(a => a.Address)
+            .Select(a => a.Address).Distinct().Take(MostAlikeWeak).ToList();
+
+    /// <param name="candidates">
+    /// Filled with the functions left alone that may still be a method's copy, each with the methods to compare
+    /// it with: the comparison of their lifted code is exact but strict (other saved registers, another flag
+    /// byte and it fails); comparing what the two recover to settles the rest when a caller needs it.
+    /// </param>
+    public static Dictionary<ulong, List<ulong>> Find(ProgramAnalysis program, Dictionary<ulong, Candidates>? candidates = null)
     {
         var result = new Dictionary<ulong, List<ulong>>();
         NativeImage image = program.Model.Image;
@@ -56,12 +115,15 @@ public static class NearCopyFinder
         if (callees.Count == 0) return result;
 
         // The listed methods, by what they refer to.
-        var listed = new Dictionary<string, List<(ulong Address, int Instructions)>>();
+        var listed = new Dictionary<string, List<Listed>>();
+        var listedWeak = new Dictionary<string, List<Listed>>();
         foreach (ulong address in model.MethodsByAddress.Keys.Concat(model.InstsByAddress.Keys).Distinct())
         {
             if (Fingerprint(program, address) is not { } print) continue;
-            if (!listed.TryGetValue(print.Key, out var list)) listed[print.Key] = list = [];
-            list.Add((address, print.Instructions));
+            var table = print.Weak ? listedWeak : listed;
+            if (print.Weak && (NoWeakCopies || print.Key.Length == 0)) continue;
+            if (!table.TryGetValue(print.Key, out var list)) table[print.Key] = list = [];
+            list.Add(new Listed(address, print.Instructions, print.Accesses));
         }
 
         ulong traced = Environment.GetEnvironmentVariable("REWIND_NEAR_COPIES_TRACE") is { } t ? Convert.ToUInt64(t, 16) : 0;
@@ -72,6 +134,7 @@ public static class NearCopyFinder
                 Console.WriteLine($"near copies: method 0x{of}: {Fingerprint(program, Convert.ToUInt64(of, 16))?.Key ?? "(no fingerprint)"}");
         }
         var canonical = new Dictionary<ulong, string?>();
+        var canonicalStrict = new Dictionary<ulong, string?>();
         string? dump = Environment.GetEnvironmentVariable("REWIND_NEAR_COPIES_DUMP");
         var rejected = dump is { Length: > 0 } ? new List<string>() : null;
         foreach (ulong callee in callees)
@@ -79,17 +142,36 @@ public static class NearCopyFinder
             string? why = null;
             // (A function that refers to nothing of its own - "return Vector2.zero" - cannot be told apart from
             // every other function doing the same: Vector2.zero and RenderTexture.GetTexelOffset compile alike.)
-            if (Fingerprint(program, callee) is not { } print) why = "few references";
+            if (Fingerprint(program, callee) is not { } print) why = "not read";
+            else if (print.Weak)
+            {
+                if (NoWeakCopies || print.Key.Length == 0) why = "few references";
+                else if (!listedWeak.TryGetValue(print.Key, out var alike)) why = "few references, no method refers to the same";
+                else
+                {
+                    List<ulong> nearest = Nearest(alike, print);
+                    if (SameCode(program, callee, nearest, canonicalStrict, strict: true) is { Count: > 0 } equal) result[callee] = equal;
+                    else
+                    {
+                        why = "few references, no method with the same code";
+                        if (candidates != null && nearest.Count != 0) candidates[callee] = Compared(alike, print);
+                    }
+                }
+            }
             else if (!listed.TryGetValue(print.Key, out var same)) why = "no method refers to the same";
             else if (same.Select(s => s.Address).Distinct().Count() != 1)
             {
                 // Several methods refer to the same: the ones whose lifted code is the copy's.
                 if (SameCode(program, callee, same.Select(s => s.Address).Distinct().ToList(), canonical) is { Count: > 0 } equal) result[callee] = equal;
-                else why = "several methods refer to the same";
+                else
+                {
+                    why = "several methods refer to the same";
+                    if (candidates != null) candidates[callee] = Compared(same, print);
+                }
             }
             else
             {
-                var (method, instructions) = same[0];
+                var (method, instructions, _) = same[0];
                 if (Math.Abs(instructions - print.Instructions) * 5 > Math.Max(instructions, print.Instructions)) why = "length differs";
                 else if (!SameArguments(program, callee, method)) why = "arguments differ";
                 else result[callee] = [method];
@@ -113,6 +195,7 @@ public static class NearCopyFinder
         if (cfg.Blocks.Count == 0 || cfg.Blocks.Count > 400) return null;
         var references = new List<string>();
         var slots = new HashSet<ulong>();
+        var accesses = new List<long>();
         int count = 0;
         void Refer(ulong target)
         {
@@ -143,6 +226,15 @@ public static class NearCopyFinder
                     case A64Op.Ldr when !ins.Vector && ins.Mode == A64Mode.Offset && ins.Rn < 31 && pages.TryGetValue(ins.Rn, out ulong slotPage):
                         Refer(slotPage + (ulong)ins.Imm);
                         break;
+                    // (What is read or written at an offset of an object or of a block of fields - not of the
+                    // stack, whose layout is each compilation's own, nor of a page of the image.)
+                    case A64Op.Ldr or A64Op.Str or A64Op.Ldp or A64Op.Stp when ins.Mode == A64Mode.Offset && ins.Rn < 29 && !pages.ContainsKey(ins.Rn):
+                    {
+                        long kind = ins.Op is A64Op.Str or A64Op.Stp ? 1L << 40 : 0;
+                        accesses.Add(kind | ((long)ins.Size << 32) | (uint)ins.Imm);
+                        if (ins.Op is A64Op.Ldp or A64Op.Stp) accesses.Add(kind | ((long)ins.Size << 32) | (uint)(ins.Imm + ins.Size));
+                        break;
+                    }
                     case A64Op.LdrLit or A64Op.Adr:
                         Refer(ins.Target);
                         break;
@@ -154,23 +246,24 @@ public static class NearCopyFinder
                     if (A64Cfg.Writes(ins, r)) pages.Remove(r);
             }
         }
-        if (slots.Count < 2 || references.Count < 3) return null;
         references.Sort(StringComparer.Ordinal);
-        return new Print(string.Join(",", references), count, slots.Count);
+        accesses.Sort();
+        return new Print(string.Join(",", references), count, slots.Count, Weak: slots.Count < 2 || references.Count < 3, accesses.ToArray());
     }
 
-    private const int MostAlike = 8;
+    private const int MostAlike = 8, MostAlikeWeak = 24;
+    private static readonly bool NoWeakCopies = Environment.GetEnvironmentVariable("REWIND_NO_WEAK_COPIES") != null;
 
     /// <summary>
     /// The listed methods among <paramref name="candidates"/> (a few at most) whose lifted code is the
     /// function's: the same values computed the same way, the same calls, the same flow.
     /// </summary>
-    private static List<ulong>? SameCode(ProgramAnalysis program, ulong copy, List<ulong> candidates, Dictionary<ulong, string?> cache)
+    private static List<ulong>? SameCode(ProgramAnalysis program, ulong copy, List<ulong> candidates, Dictionary<ulong, string?> cache, bool strict = false)
     {
-        if (candidates.Count > MostAlike) return null;
+        if (candidates.Count > (strict ? MostAlikeWeak : MostAlike)) return null;
         string? Of(ulong address)
         {
-            if (!cache.TryGetValue(address, out string? text)) cache[address] = text = Canonical(program, address);
+            if (!cache.TryGetValue(address, out string? text)) cache[address] = text = Canonical(program, address, strict);
             return text;
         }
         if (Of(copy) is not { } mine) return null;
@@ -185,7 +278,8 @@ public static class NearCopyFinder
     /// blocks in reverse post order, values numbered as they are first met, constants by value, calls by what
     /// they call.
     /// </summary>
-    private static string? Canonical(ProgramAnalysis program, ulong address)
+    /// <param name="strict">An unknown function that is called is written by its address: the same one, or the code is not the same.</param>
+    public static string? Canonical(ProgramAnalysis program, ulong address, bool strict = false)
     {
         Function fn;
         try
@@ -232,6 +326,7 @@ public static class NearCopyFinder
                         if (target.Helper is { } helper) sb.Append("[h").Append((int)helper.Kind).Append(']');
                         else if (target.Methods.Count != 0) sb.Append("[m").Append(target.Methods[0].Index).Append(']');
                         else if (target.Insts.Count != 0) sb.Append("[i").Append(target.Insts[0].Method.Index).Append(']');
+                        else if (strict) sb.Append("[?").Append(call.Target.ToString("X")).Append(']');
                         else sb.Append("[?]"); // (an unknown function: its address says nothing)
                     }
                 }

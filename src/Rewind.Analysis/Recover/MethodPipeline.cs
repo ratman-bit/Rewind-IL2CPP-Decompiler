@@ -126,6 +126,37 @@ public sealed class MethodPipeline
         return false;
     }
 
+    /// <summary>
+    /// The check for a function nothing names: read as the listed method at <paramref name="original"/>, the code
+    /// at <paramref name="address"/> must recover completely and to that method's own statements, one for one
+    /// (in the form that does not depend on how the machine code was laid out).
+    /// </summary>
+    private bool VerifySame(ulong address, ulong original)
+    {
+        MethodDef? method = null;
+        TypeSig[] classArgs = [], methodArgs = [];
+        if (_program.Model.MethodsByAddress.TryGetValue(original, out List<MethodDef>? defs))
+            method = defs.FirstOrDefault(m => m.DeclaringType.GenericParameters.Length == 0 && m.GenericParameters.Length == 0);
+        if (method == null && _program.Model.InstsByAddress.TryGetValue(original, out List<MethodInst>? insts) && insts.Count != 0)
+            (method, classArgs, methodArgs) = (insts[0].Method, insts[0].ClassArguments, insts[0].MethodArguments);
+        if (method == null) return false;
+        try
+        {
+            if (!_program.OwnBodies.TryGetValue(original, out string? own))
+            {
+                HMethod recovered = RecoverAt(method, classArgs, methodArgs, original);
+                _program.OwnBodies[original] = own = recovered.Problems.Count == 0 ? HirPrinter.Canonical(recovered) : null;
+            }
+            if (string.IsNullOrEmpty(own)) return false;
+            HMethod copy = RecoverAt(method, classArgs, methodArgs, address);
+            return copy.Problems.Count == 0 && HirPrinter.Canonical(copy) == own;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException and not StackOverflowException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>For inspection: the listed method at <paramref name="original"/> recovered from its own code and from the code at <paramref name="address"/>.</summary>
     public (MethodDef? Method, HMethod? Own, HMethod? Copy, string? Error) RecoverBoth(ulong address, ulong original)
     {
@@ -555,8 +586,10 @@ public sealed class MethodPipeline
         // The method asked for: nothing else is being built around it.
         bool before = _program.OwnTranslation;
         Func<ulong, ulong[], bool>? verifier = _program.NamedVerifier;
+        Func<ulong, ulong, bool>? sameVerifier = _program.SameVerifier;
         _program.OwnTranslation = _program.Building == 1;
         _program.NamedVerifier = VerifyNamed; // asked while this pipeline translates (it is not lifting then): it can do the reading
+        _program.SameVerifier = VerifySame;
         HMethod result;
         try
         {
@@ -566,6 +599,7 @@ public sealed class MethodPipeline
         {
             _program.OwnTranslation = before;
             _program.NamedVerifier = verifier;
+            _program.SameVerifier = sameVerifier;
         }
         FoldUnkeptReceivers(result);
         // A networked property read in the middle of a struct being filled kept the stores apart (its check is a

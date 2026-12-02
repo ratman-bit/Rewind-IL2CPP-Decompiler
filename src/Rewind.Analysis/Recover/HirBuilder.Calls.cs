@@ -514,7 +514,9 @@ public sealed partial class HirBuilder
             {
                 // The address of a class's static data is the address of its first static field.
                 TypeDef? owner = statics.Type.Definition;
-                FieldDef? first = owner?.Fields.FirstOrDefault(f => f.IsStatic && !f.IsLiteral && f.Offset == 0);
+                FieldDef? first = statics.Thread
+                    ? owner?.Fields.FirstOrDefault(f => f.IsThreadStatic)
+                    : owner?.Fields.FirstOrDefault(f => f.IsStatic && !f.IsLiteral && f.Offset == 0);
                 if (first == null) return null;
                 TypeSig fieldType = statics.Type is GenericInstSig generic ? _m.Sigs.Substitute(first.Type, generic.Arguments, []) : first.Type;
                 return new HField { Object = null, Field = first, DeclaringType = statics.Type, Type = fieldType };
@@ -651,6 +653,82 @@ public sealed partial class HirBuilder
         return null;
     }
 
+    private static readonly bool NoRecoveredCopies = Environment.GetEnvironmentVariable("REWIND_NO_RECOVERED_COPIES") != null;
+
+    /// <summary>
+    /// A function that no table lists and no caller names, which recovers to the same statements as a listed
+    /// method when read as it: the compiler's private copy of that method (see ProgramAnalysis.CopyByRecovery).
+    /// Asked in the method a recovery was asked for only, as for copies a caller names.
+    /// </summary>
+    private CallTarget? RecoveredCopy(Node call, ulong address)
+    {
+        if (!_p.OwnTranslation || _p.Translations != 1) return null;
+        if (_p.CopyByRecovery(address) is not { } found) return null;
+        // The statements say what the function does, not on what: a method of another type with the same
+        // statements does the same to an object laid out the same. What the call hands over must be what the
+        // method takes, where its type is known - and an object a method is called on must be known to be one
+        // of the method's class (a call written on a guessed class would cast to it, and fail on any other).
+        var target = new CallTarget();
+        foreach (MethodDef m in found.Methods)
+            if (FitsCall(call, m, [], []))
+                target.Methods.Add(m);
+        foreach (MethodInst inst in found.Insts)
+            if (FitsCall(call, inst.Method, inst.ClassArguments, inst.MethodArguments))
+                target.Insts.Add(inst);
+        if (!target.IsManaged) return null;
+        string name = target.Methods.Count != 0 ? target.Methods[0].FullName : target.Insts[0].ToString() ?? "";
+        _h.Notes.Add($"call target 0x{address:X} recovers to the same statements as {name}: a private copy of it");
+        return target;
+    }
+
+    /// <summary>Whether what a call hands over is, as far as its types are known, what the method takes (see RecoveredCopy).</summary>
+    private bool FitsCall(Node call, MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
+    {
+        _peeking++;
+        try
+        {
+            MethodAbi abi = _p.Abi.For(method, classArgs, methodArgs);
+            foreach (AbiParam p in abi.Params)
+            {
+                if (p.Role is ParamRole.MethodInfo or ParamRole.ReturnBuffer || p.Pass == PassKind.Float || p.Type == null) continue;
+                if (IntAt(call, p.Position) is not { } node) continue;
+                Sem s = Eval(node);
+                TypeSig? actual = s switch
+                {
+                    SVal v => v.Type,
+                    SRef r => r.Type,
+                    SNewObject o => o.Type,
+                    SFrame f when _fakeBoxes.ContainsKey(f.Offset) => _object,
+                    SFrame f when _frameTypes.TryGetValue(f.Offset, out TypeSig? local) => local,
+                    SFrame f when p.Role == ParamRole.This && StoredStruct(f.Offset) is { } held => held,
+                    _ => null,
+                };
+                TypeSig expected = p.Type is ByRefSig byRef ? byRef.ElementType : p.Type;
+                bool receiver = p.Role == ParamRole.This;
+                if (actual == null)
+                {
+                    // (An object of unknown class: not known to be one of the method's.)
+                    if (receiver && IsReference(expected)) return false;
+                    continue;
+                }
+                if (actual is ByRefSig or PointerSig && s is SVal) continue; // an address: what it points at is not told here
+                if (ReferenceEquals(actual, expected) || actual.Key == expected.Key || SharesCode(actual, expected)) continue;
+                if (IsReference(actual) && IsReference(expected))
+                {
+                    if (IsAssignable(actual, expected)) continue;
+                    return false;
+                }
+                // A struct where another struct is taken, or a struct where an object is: not this method's.
+                if (receiver || IsStructType(actual) || IsStructType(expected)) return false;
+            }
+            return true;
+        }
+        finally
+        {
+            _peeking--;
+        }
+    }
+
     private static readonly bool NoNativeFloatArgs = Environment.GetEnvironmentVariable("REWIND_NO_NATIVE_FLOAT_ARGS") != null;
 
     /// <summary>
@@ -691,6 +769,7 @@ public sealed partial class HirBuilder
             return;
         }
         if (!target.IsManaged && target.Helper == null && !NoNamedCopies && NamedCopy(call, info.Target) is { } named) target = named;
+        if (!target.IsManaged && target.Helper == null && !NoRecoveredCopies && RecoveredCopy(call, info.Target) is { } same) target = same;
         if (target.IsManaged)
         {
             EmitManagedCall(call, target, tail);
@@ -2203,6 +2282,7 @@ public sealed partial class HirBuilder
 
     private static readonly bool NoPInvokeChoices = Environment.GetEnvironmentVariable("REWIND_NO_PINVOKE_CHOICES") != null;
     private static readonly bool NoPInvokeStubs = Environment.GetEnvironmentVariable("REWIND_NO_PINVOKE_STUBS") != null;
+    private static readonly bool NoThreadStatics = Environment.GetEnvironmentVariable("REWIND_NO_THREAD_STATICS") != null;
 
     /// <summary>Whether two methods take and return the same types (by name, across assemblies).</summary>
     private static bool SameSignature(MethodDef a, MethodDef b) =>
@@ -2448,6 +2528,15 @@ public sealed partial class HirBuilder
                 if (a0 == null || result == null) break;
                 _sem[result] = new SUnboxed(a0);
                 return;
+            case HelperKind.ThreadStaticData:
+            {
+                // The calling thread's block of the class's [ThreadStatic] fields: a read or write at an offset
+                // of it is the field there. (The call does nothing else; unused, it is nothing.)
+                if (NoThreadStatics || tail || a0 == null || EvalKlass(a0) is not { } owner) break;
+                if (_p.Layouts.ThreadStatics(owner).Count == 0) break;
+                if (result != null) _sem[result] = new SStatics(owner, thread: true);
+                return;
+            }
             case HelperKind.ArraySetAt or HelperKind.ArrayGetAt or HelperKind.ArrayGetAddressAt:
             {
                 // An array's own accessors (GetAt, SetAt, GetAddressAt: the bounds check, then the element),

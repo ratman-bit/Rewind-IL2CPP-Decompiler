@@ -162,7 +162,7 @@ public static class HelperRoles
             addresses.Clear();
             for (int k = 0; k < count; k++)
             {
-                A64Instruction i = A64Decoder.Decode(model.Image.U32(start + (ulong)k * 4), start + (ulong)k * 4);
+                A64Instruction i = A64Decoder.DecodeAt(model.Image, start + (ulong)k * 4);
                 if (i.Op == A64Op.Bl)
                 {
                     ulong target = i.Target;
@@ -182,7 +182,7 @@ public static class HelperRoles
                         for (int back = Math.Max(0, k - 8); back <= k; back++)
                         {
                             ulong at = start + (ulong)back * 4;
-                            Console.Error.WriteLine($"    {at:X}  {A64Format.Describe(A64Decoder.Decode(model.Image.U32(at), at))}");
+                            Console.Error.WriteLine($"    {at:X}  {A64Format.Describe(A64Decoder.DecodeAt(model.Image, at))}");
                         }
                     }
                 }

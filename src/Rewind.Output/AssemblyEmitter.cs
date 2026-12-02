@@ -64,6 +64,13 @@ public sealed class AssemblyEmitter
         if (import.SetLastError) attributes |= PInvokeAttributes.SupportsLastError;
         method.PInvokeInfo = new PInvokeInfo(attributes, import.EntryPoint, library);
     }
+
+    /// <summary>Gives a P/Invoke declaration that the build links directly the name of the function it is linked to.</summary>
+    public void SetEntryPoint(MethodDef declaration, string entryPoint)
+    {
+        if (_methods.TryGetValue(declaration, out MethodDefinition? method) && method.IsPInvokeImpl && method.PInvokeInfo is { } info)
+            info.EntryPoint = entryPoint;
+    }
     public TypeDefinition this[TypeDef type] => _types[type];
     public MethodDefinition this[MethodDef method] => _methods[method];
     public FieldDefinition this[FieldDef field] => _fields[field];

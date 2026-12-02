@@ -76,6 +76,7 @@ public static class Decompiler
         {
             sw.Restart();
             foreach (Rewind.Analysis.Runtime.PInvokeImport import in program.PInvokeDeclarations) emitter.SetImport(import);
+            foreach (var (declaration, symbol) in program.LinkedImports) emitter.SetEntryPoint(declaration, symbol);
             var bodies = new BodyEmitter(emitter, model) { RawAllocator = program.RawAllocator, TypeFromHandle = program.TypeFromHandle };
             bool genericBodies = Environment.GetEnvironmentVariable("REWIND_NO_GENERIC_BODIES") == null;
             bool genericGaps = Environment.GetEnvironmentVariable("REWIND_NO_GENERIC_GAPS") == null;
@@ -373,6 +374,19 @@ public static class Decompiler
                     try
                     {
                         SyntaxTree tree = decompiler.DecompileType(item.Name);
+                        // The class the C# compiler makes for its own helpers (ComputeStringHash for a switch on a
+                        // string, the data of array initializers) is left out by the C# decompiler as compiler-made:
+                        // the file came out empty, and code that calls into it did not compile. Written by its handle.
+                        if (!NoPrivateDetails && item.Name.TopLevelTypeName.Name.StartsWith("<PrivateImplementationDetails>", StringComparison.Ordinal) &&
+                            !tree.Descendants.OfType<TypeDeclaration>().Any() &&
+                            decompiler.TypeSystem.MainModule.GetTypeDefinition(item.Name) is { } details)
+                        {
+                            tree = decompiler.Decompile(new[] { details.MetadataToken });
+                            // (Its fields are internal and of its private nested structs: allowed in IL, not in C#.)
+                            foreach (TypeDeclaration nested in tree.Descendants.OfType<TypeDeclaration>().Where(t => t.Parent is TypeDeclaration))
+                                if ((nested.Modifiers & Modifiers.Private) != 0)
+                                    nested.Modifiers = (nested.Modifiers & ~Modifiers.Private) | Modifiers.Internal;
+                        }
                         // An iterator whose rebuilt "yield return"s could never advance: the type is written with its
                         // state machines as classes instead (see IteratorCheck).
                         if (!options.StateMachines && !NoIteratorCheck)
@@ -473,6 +487,7 @@ public static class Decompiler
 
     private static readonly bool NoClosureCheck = Environment.GetEnvironmentVariable("REWIND_NO_CLOSURE_CHECK") != null;
     private static readonly bool NoIteratorCheck = Environment.GetEnvironmentVariable("REWIND_NO_ITERATOR_CHECK") != null;
+    private static readonly bool NoPrivateDetails = Environment.GetEnvironmentVariable("REWIND_NO_PRIVATE_DETAILS") != null;
     /// <summary>The whole type as state machines where one iterator is not fit, as it was before single methods could be kept.</summary>
     private static readonly bool NoSelectiveIterators = Environment.GetEnvironmentVariable("REWIND_NO_SELECTIVE_ITERATORS") != null;
 

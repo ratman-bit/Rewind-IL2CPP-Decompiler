@@ -69,6 +69,12 @@ public sealed class ProgramAnalysis
     /// <summary>Unlisted functions that are a listed method compiled again, differently (see <see cref="NearCopyFinder"/>): copy to method address.</summary>
     public Dictionary<ulong, List<ulong>> NearCopies { get; private set; } = [];
 
+    /// <summary>
+    /// Unlisted functions that may be a listed method's copy, with the methods each is compared with when a
+    /// caller needs to know (see <see cref="CopyByRecovery"/>).
+    /// </summary>
+    public Dictionary<ulong, NearCopyFinder.Candidates> CopyCandidates { get; private set; } = [];
+
     private Recover.AccessorIndex? _accessors;
     /// <summary>Which method of a class is the plain accessor of which field (computed on demand).</summary>
     public Recover.AccessorIndex Accessors => _accessors ??= new Recover.AccessorIndex(this);
@@ -119,7 +125,7 @@ public sealed class ProgramAnalysis
         var bySlot = new Dictionary<ulong, PInvokeImport>();
         var byMethod = new Dictionary<MethodDef, PInvokeImport>();
         var shared = new HashSet<ulong>();
-        foreach (PInvokeImport import in PInvokeImports.Scan(Model, Helpers))
+        foreach (PInvokeImport import in PInvokeImports.Scan(Model, Helpers, Context))
         {
             byMethod[import.Method] = import;
             if (!bySlot.TryAdd(import.CacheSlot, import)) shared.Add(import.CacheSlot);
@@ -248,6 +254,83 @@ public sealed class ProgramAnalysis
         return _copiesOf[(address, method.Index + ":" + asked)] = same;
     }
 
+    /// <summary>
+    /// Set by the method pipeline: whether the function at an address, read as the listed method at another,
+    /// recovers completely to the very statements that method recovers to.
+    /// </summary>
+    public Func<ulong, ulong, bool>? SameVerifier { get; set; }
+    /// <summary>The recovered statements of listed methods, in the form bodies are compared in (null: not recovered completely).</summary>
+    public Dictionary<ulong, string?> OwnBodies { get; } = [];
+    private readonly Dictionary<ulong, CallTarget?> _recoveredCopies = [];
+    public int RecoveredCopyChecks, RecoveredCopiesFound;
+
+    /// <summary>
+    /// The listed method an unlisted function is a private copy of, told by recovering it: read as that method,
+    /// it gives the statements the method's own code gives, all of them and nothing unexplained. Nothing names
+    /// the method here (no descriptor is handed over); the methods tried are those that refer to the same
+    /// classes, methods and runtime functions and are about as long (<see cref="CopyCandidates"/>). Two bodies
+    /// that are the same statements do the same, so a call of the function is a call of the method.
+    ///
+    /// Two methods of different types can be the same statements (two awaiters that each pass on to the task
+    /// they hold): the function is then the copy of either, and which one a call means is told by what it is
+    /// called on - so all of them are given, as for functions whose code equals several methods'. They read and
+    /// write the same, which puts them side by side among the methods compared; where the list was cut short
+    /// just there, another may have been left out, and the function is left alone.
+    /// </summary>
+    public CallTarget? CopyByRecovery(ulong address)
+    {
+        if (_recoveredCopies.TryGetValue(address, out CallTarget? known)) return known;
+        if (SameVerifier == null || !CopyCandidates.TryGetValue(address, out NearCopyFinder.Candidates? compared)) return null;
+        _recoveredCopies[address] = null; // while it is being checked (the check may come back here)
+        CallTarget? found = null;
+        ulong size = SizeBound(address);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        int group = -1;
+        for (int index = 0; index < compared.Addresses.Length; index++)
+        {
+            ulong original = compared.Addresses[index];
+            if (group >= 0 && compared.Groups[index] != group) continue;
+            MethodDef? method = null;
+            if (Model.MethodsByAddress.TryGetValue(original, out List<MethodDef>? defs))
+                method = defs.FirstOrDefault(m => m.DeclaringType.GenericParameters.Length == 0 && m.GenericParameters.Length == 0);
+            if (method == null && Model.InstsByAddress.TryGetValue(original, out List<MethodInst>? insts) && insts.Count != 0) method = insts[0].Method;
+            if (method == null) continue;
+            ulong listed = SizeBound(original);
+            if (size != ulong.MaxValue && listed != ulong.MaxValue && (size > 2 * listed + 32 || listed > 2 * size + 32)) continue;
+            RecoveredCopyChecks++;
+            bool same;
+            _assumed.Add((address, method));
+            int assumedAt = _assumedAt;
+            _assumedAt = Auxiliary;
+            try
+            {
+                same = SameVerifier(address, original);
+            }
+            finally
+            {
+                _assumed.Remove((address, method));
+                _assumedAt = assumedAt;
+            }
+            if (CopyTrace) Console.Error.WriteLine($"[copy] 0x{address:X} read as {method.FullName}: {(same ? "the same statements" : "not the same")}");
+            if (!same) continue;
+            found ??= new CallTarget();
+            group = compared.Groups[index];
+            if (Model.MethodsByAddress.TryGetValue(original, out List<MethodDef>? ms))
+                foreach (MethodDef m in ms)
+                    if (!found.Methods.Contains(m))
+                        found.Methods.Add(m);
+            if (Model.InstsByAddress.TryGetValue(original, out List<MethodInst>? instances))
+                foreach (MethodInst i in instances)
+                    if (!found.Insts.Contains(i))
+                        found.Insts.Add(i);
+            // (The last one compared, of a list cut short: its like may be among those left out.)
+            if (!compared.Complete && index == compared.Addresses.Length - 1) found = null;
+        }
+        if (found != null) RecoveredCopiesFound++;
+        NamedCheckTime += watch.ElapsedMilliseconds;
+        return _recoveredCopies[address] = found;
+    }
+
     private readonly Dictionary<ulong, bool> _inlinable = [];
 
     /// <summary>
@@ -358,6 +441,25 @@ public sealed class ProgramAnalysis
             list.Add(method);
         }
         return result;
+    }
+
+    /// <summary>
+    /// The P/Invoke declarations the build links directly, each with the name of the function it is linked to:
+    /// the entry point its [DllImport] names (the metadata keeps only the method's own name, which need not be it).
+    /// </summary>
+    public IEnumerable<(MethodDef Method, string Symbol)> LinkedImports
+    {
+        get
+        {
+            if (Model.Image is not Rewind.Binary.ElfImage elf) yield break;
+            foreach (var (stub, declarations) in PInvokeStubs)
+            {
+                if (!elf.ImportStubs.TryGetValue(stub, out string? symbol) || symbol.Length == 0) continue;
+                int version = symbol.IndexOf('@');
+                if (version > 0) symbol = symbol[..version];
+                foreach (MethodDef declaration in declarations) yield return (declaration, symbol);
+            }
+        }
     }
 
     /// <summary>All P/Invoke declarations whose wrapper could be read.</summary>
@@ -510,7 +612,7 @@ public sealed class ProgramAnalysis
         InlineCopies = InlineCopyFinder.Find(this);
         // Copies compiled differently from the method (AArch64): calls to them are calls to the method, like
         // calls to exact copies.
-        NearCopies = NearCopyFinder.Find(this);
+        NearCopies = NearCopyFinder.Find(this, CopyCandidates);
         foreach (var (copy, originals) in NearCopies) ExactCopies.Copies.TryAdd(copy, originals.ToArray());
         _shapes.Clear();
     }
@@ -545,6 +647,7 @@ public sealed class ProgramAnalysis
         ExactCopies = source.ExactCopies;
         InlineCopies = source.InlineCopies;
         NearCopies = source.NearCopies;
+        CopyCandidates = source.CopyCandidates;
         FrameHints = source.FrameHints;
         // (Tables made on first use: made now, by the one thread that forks, and then only read.)
         _instsOf = source.InstTable();

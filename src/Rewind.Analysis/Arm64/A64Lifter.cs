@@ -171,6 +171,7 @@ public sealed partial class A64Lifter : IMachineLifter
         foreach (Block block in _fn.Blocks) _ssa.Seal(block);
         SettleDeferredConditions();
         _ssa.Finish();
+        if (!NoRefold) RefoldConstants();
         return _fn;
     }
 
@@ -611,25 +612,98 @@ public sealed partial class A64Lifter : IMachineLifter
     {
         if (type == VT.I64 && address.Op == Op.Add && address.In[0] is { Op: Op.Param, Imm: VarTpidr } && address.In[1].IsConstValue(0x28))
             return C(VT.I64, StackGuard);
-        if (address.IsConst)
+        if (address.IsConst && ConstantData((ulong)address.Imm, type) is { } data) return data;
+        return _b.Load(address, type);
+    }
+
+    /// <summary>What a read of image data at a fixed address gives, when the data cannot change.</summary>
+    private Node? ConstantData(ulong va, VT type)
+    {
+        ImageSection? section = _image.SectionAt(va);
+        // (The GOT, through which position-independent code reaches the metadata, is constant once relocated.)
+        bool constant = section != null && !section.IsExecutable && (!section.IsWritable || (type == VT.I64 && _image.IsReadOnlyAfterLoad(va)));
+        if (!constant || !_image.IsMapped(va, type.Bytes())) return null;
+        long raw = type.Bytes() switch
         {
-            ulong va = (ulong)address.Imm;
-            ImageSection? section = _image.SectionAt(va);
-            // (The GOT, through which position-independent code reaches the metadata, is constant once relocated.)
-            bool constant = section != null && !section.IsExecutable && (!section.IsWritable || (type == VT.I64 && _image.IsReadOnlyAfterLoad(va)));
-            if (constant && _image.IsMapped(va, type.Bytes()))
+            1 => _image.U8(va),
+            2 => _image.U16(va),
+            4 => _image.U32(va),
+            _ => (long)_image.U64(va),
+        };
+        return _b.Const(type, raw);
+    }
+
+    private static readonly bool NoRefold = Environment.GetEnvironmentVariable("REWIND_NO_A64_REFOLD") != null;
+
+    /// <summary>
+    /// The builder folds "page + offset" and reads of constant data where it meets them. Inside a loop it meets
+    /// them too early: that the register still holds the page it was given before the loop is known only when the
+    /// merge at the loop's head is settled, last of all. The same folding once more, for what that left behind
+    /// (an address in two parts is no address to the passes that follow).
+    /// </summary>
+    private void RefoldConstants()
+    {
+        var replace = new Dictionary<Node, Node>();
+        bool changed = true;
+        for (int round = 0; changed && round < 8; round++)
+        {
+            changed = false;
+            foreach (Block b in _fn.Blocks)
             {
-                long raw = type.Bytes() switch
+                // A merge of one number, set anew on each way in (the same page named in two branches).
+                for (int p = b.Phis.Count - 1; p >= 0; p--)
                 {
-                    1 => _image.U8(va),
-                    2 => _image.U16(va),
-                    4 => _image.U32(va),
-                    _ => (long)_image.U64(va),
-                };
-                return _b.Const(type, raw);
+                    Node phi = b.Phis[p];
+                    Node? same = null;
+                    bool one = phi.In.Length != 0;
+                    for (int k = 0; k < phi.In.Length && one; k++)
+                    {
+                        if (replace.TryGetValue(phi.In[k], out Node? simpler)) phi.In[k] = simpler;
+                        Node input = phi.In[k];
+                        if (ReferenceEquals(input, phi)) continue;
+                        if (!input.IsConst || input.Type != phi.Type || (same != null && same.Imm != input.Imm)) one = false;
+                        else same ??= input;
+                    }
+                    if (!one || same == null) continue;
+                    replace[phi] = same;
+                    phi.Dead = true;
+                    b.Phis.RemoveAt(p);
+                    changed = true;
+                }
+                bool removed = false;
+                foreach (Node n in b.Nodes)
+                {
+                    if (n.Dead) continue;
+                    if (replace.Count != 0)
+                        for (int k = 0; k < n.In.Length; k++)
+                            if (replace.TryGetValue(n.In[k], out Node? simpler)) n.In[k] = simpler;
+                    Node? folded = n.Op switch
+                    {
+                        Op.Add when n.In[0].IsConst && n.In[1].IsConst => _b.Const(n.Type, n.In[0].Imm + n.In[1].Imm),
+                        Op.Load when n.In[0].IsConst && n.Type is VT.I8 or VT.I16 or VT.I32 or VT.I64 => ConstantData(n.In[0].UImm, n.Type),
+                        Op.ZExt when n.In[0].IsConst => _b.ZExt(n.In[0], n.Type),
+                        Op.SExt when n.In[0].IsConst => _b.SExt(n.In[0], n.Type),
+                        Op.Trunc when n.In[0].IsConst => _b.Trunc(n.In[0], n.Type),
+                        _ => null,
+                    };
+                    if (folded == null) continue;
+                    replace[n] = folded;
+                    n.Dead = true;
+                    removed = changed = true;
+                }
+                if (removed) b.Nodes.RemoveAll(n => n.Dead);
             }
         }
-        return _b.Load(address, type);
+        if (replace.Count == 0) return;
+        foreach (Block b in _fn.Blocks)
+        {
+            foreach (Node phi in b.Phis)
+                for (int k = 0; k < phi.In.Length; k++)
+                    if (replace.TryGetValue(phi.In[k], out Node? simpler)) phi.In[k] = simpler;
+            foreach (Node n in b.Nodes)
+                for (int k = 0; k < n.In.Length; k++)
+                    if (replace.TryGetValue(n.In[k], out Node? simpler)) n.In[k] = simpler;
+        }
     }
 
     private Node At(Node address, int offset) => offset == 0 ? address : _b.Add(address, C(VT.I64, offset));
@@ -718,8 +792,20 @@ public sealed partial class A64Lifter : IMachineLifter
         return inputs.ToArray();
     }
 
-    private void AfterCall(Node call, CallShape? shape, CallReturn returns)
+    /// <summary>
+    /// Calls (by the address of the call instruction) known to give a result in x0 and x1 although nothing about
+    /// them was known when lifting: the method a call through a pointer, or a private copy, turned out to call
+    /// returns a struct of two words. Set by the method pipeline around a second lift of a method.
+    /// </summary>
+    [ThreadStatic] internal static HashSet<ulong>? PairResultCalls;
+
+    private void AfterCall(Node call, CallShape? shape, CallReturn returns, ulong at)
     {
+        if (shape == null && PairResultCalls != null && PairResultCalls.Contains(at))
+        {
+            shape = new CallShape { IntResults = 2, FloatResults = 4, Returns = CallReturn.Unknown };
+            returns = CallReturn.Integer;
+        }
         Node Proj(int which, VT type)
         {
             Node p = _b.Raw(Op.Proj, type, call);
@@ -727,7 +813,11 @@ public sealed partial class A64Lifter : IMachineLifter
             return p;
         }
         bool any = returns == CallReturn.Unknown;
-        int ints = shape?.IntResults ?? 1, floats = shape?.FloatResults ?? 1;
+        // A call about which nothing is known here (through a pointer: a virtual method, a delegate; or of a
+        // function no table lists, which may turn out to be a method's private copy) may give a struct of up to
+        // four floats (a color, a vector): one in each of v0 to v3.
+        bool wideFloats = any && shape == null && !NoWideResults;
+        int ints = shape?.IntResults ?? 1, floats = shape?.FloatResults ?? (wideFloats ? 4 : 1);
         SetVar(0, any || returns == CallReturn.Integer ? Proj(CallResult.IntReturn, VT.I64) : _b.Undef(VT.I64));
         SetVar(1, ints >= 2 && returns == CallReturn.Integer ? Proj(CallResult.IntReturn2, VT.I64) : _b.Undef(VT.I64));
         for (int r = 2; r <= 18; r++) SetVar(r, _b.Undef(VT.I64));
@@ -752,6 +842,8 @@ public sealed partial class A64Lifter : IMachineLifter
         SetVar(VarFlags, _b.Undef(VT.Flags));
     }
 
+    private static readonly bool NoWideResults = Environment.GetEnvironmentVariable("REWIND_NO_A64_WIDE_RESULTS") != null;
+
     private void EmitCall(in A64Instruction i, bool tail, bool noReturn)
     {
         var info = new CallInfo { NoReturn = noReturn };
@@ -772,7 +864,7 @@ public sealed partial class A64Lifter : IMachineLifter
         Node[] inputs = CaptureArguments(info, shape, indirect);
         Node call = _b.Raw(tail ? Op.TailCall : Op.Call, VT.None, inputs);
         call.Aux = info;
-        if (!tail) AfterCall(call, shape, returns);
+        if (!tail) AfterCall(call, shape, returns, i.Address);
     }
 
     private Node Intrinsic(string name, VT type, params Node[] inputs)
@@ -1276,13 +1368,19 @@ public sealed partial class A64Lifter : IMachineLifter
             {
                 if (i.FpSize == 2) Unknown(i, i.Op + " (half)");
                 Node a = R(i.Rn, i.Is64);
-                SetFp(i.Rd, _b.Raw(i.Op == A64Op.Scvtf ? Op.SIntToF : Op.UIntToF, FpType(i.FpSize), a));
+                Node converted = _b.Raw(i.Op == A64Op.Scvtf ? Op.SIntToF : Op.UIntToF, FpType(i.FpSize), a);
+                // A fixed-point number (Amount fraction bits): the integer divided by that power of two, which
+                // as a multiplication loses nothing (it only changes the exponent).
+                if (i.Amount != 0) converted = _b.Raw(Op.FMul, converted.Type, converted, PowerOfTwo(-i.Amount, i.FpSize));
+                SetFp(i.Rd, converted);
                 return;
             }
             case A64Op.FCvtToInt:
             {
                 if (i.FpSize == 2) Unknown(i, "FCvtToInt (half)");
                 Node a = Fp(i.Rn, i.FpSize);
+                // To a fixed-point number (Amount fraction bits): the value times that power of two, converted.
+                if (i.Amount != 0) a = _b.Raw(Op.FMul, a.Type, a, PowerOfTwo(i.Amount, i.FpSize));
                 // Converting with a rounding of its own: rounding to an integral value first, then the conversion.
                 if ((A64Rounding)i.Imm != A64Rounding.Zero)
                 {
@@ -1456,6 +1554,11 @@ public sealed partial class A64Lifter : IMachineLifter
     /// halves to even (Math.Round, and what the current mode is in managed code). Halves away from zero has no
     /// one-argument method.
     /// </summary>
+    /// <summary>2 to the power <paramref name="exponent"/> as a float or double constant.</summary>
+    private Node PowerOfTwo(int exponent, int fpSize) => fpSize == 8
+        ? _b.BitsToF(C(VT.I64, BitConverter.DoubleToInt64Bits(Math.ScaleB(1.0, exponent))))
+        : _b.BitsToF(C(VT.I32, BitConverter.SingleToInt32Bits(MathF.ScaleB(1f, exponent))));
+
     private static string? RoundingName(A64Rounding rounding) => rounding switch
     {
         A64Rounding.MinusInfinity => "Floor",

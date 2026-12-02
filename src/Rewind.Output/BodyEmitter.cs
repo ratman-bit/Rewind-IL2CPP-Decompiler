@@ -67,6 +67,8 @@ public sealed class BodyEmitter
 
     // ---- marker methods ----------------------------------------------------------------------------------------
 
+    private static readonly bool NoGapHandler = Environment.GetEnvironmentVariable("REWIND_NO_GAP_HANDLER") != null;
+
     private Markers MarkersFor(ModuleDefinition module)
     {
         if (_markers.TryGetValue(module, out Markers? known)) return known;
@@ -83,6 +85,51 @@ public sealed class BodyEmitter
             _emitter.Import(module, objectType));
         module.Types.Add(holder);
 
+        // Handler: nothing is set, and a gap that is reached throws. Whoever runs the rebuilt code and wants it to
+        // go on past its gaps sets this (each assembly has its own): the gap then hands it its text and gives the
+        // default value of what it stands for instead of throwing - which is not what the game computes there.
+        FieldDefinition? handler = null;
+        MethodReference? handle = null;
+        if (!NoGapHandler && _model.FindType("System.Action`1") is { } action &&
+            action.Methods.FirstOrDefault(m => m.Name == "Invoke" && !m.IsStatic && m.Parameters.Length == 1) is { } invoke)
+        {
+            TypeSig ofText = _model.Sigs.GenericInst(action, [_model.Sigs.Primitive(Il2CppTypeEnum.String)]);
+            handler = new FieldDefinition("Handler", FieldAttributes.Assembly | FieldAttributes.Static, _emitter.Import(module, ofText));
+            holder.Fields.Add(handler);
+            handle = _emitter.ImportMethod(module, invoke, ofText);
+        }
+
+        // "if (Handler != null) { Handler(text); return default; } throw new NotSupportedException(text);"
+        void Gap(MethodDefinition m, Action<ILProcessor> text)
+        {
+            m.Body = new MethodBody(m);
+            ILProcessor il = m.Body.GetILProcessor();
+            Instruction raise = il.Create(OpCodes.Nop);
+            if (handler != null && handle != null)
+            {
+                il.Emit(OpCodes.Ldsfld, handler);
+                il.Emit(OpCodes.Brfalse, raise);
+                il.Emit(OpCodes.Ldsfld, handler);
+                text(il);
+                il.Emit(OpCodes.Callvirt, handle);
+                if (m.ReturnType is GenericParameter)
+                {
+                    m.Body.InitLocals = true;
+                    var nothing = new VariableDefinition(m.ReturnType);
+                    m.Body.Variables.Add(nothing);
+                    il.Emit(OpCodes.Ldloca, nothing);
+                    il.Emit(OpCodes.Initobj, m.ReturnType);
+                    il.Emit(OpCodes.Ldloc, nothing);
+                }
+                il.Emit(OpCodes.Ret);
+            }
+            il.Append(raise);
+            text(il);
+            il.Emit(OpCodes.Newobj, _emitter.ImportMethod(module, exceptionCtor));
+            il.Emit(OpCodes.Throw);
+            m.Body.OptimizeMacros();
+        }
+
         MethodDefinition Define(string name, bool generic, bool throws)
         {
             var m = new MethodDefinition(name, MethodAttributes.Assembly | MethodAttributes.Static | MethodAttributes.HideBySig, voidType);
@@ -93,15 +140,12 @@ public sealed class BodyEmitter
                 m.ReturnType = t;
             }
             m.Parameters.Add(new ParameterDefinition("what", ParameterAttributes.None, stringType));
-            m.Body = new MethodBody(m);
-            ILProcessor il = m.Body.GetILProcessor();
-            if (throws)
+            if (throws) Gap(m, il => il.Emit(OpCodes.Ldarg_0));
+            else
             {
-                il.Emit(OpCodes.Ldarg_0);
-                il.Emit(OpCodes.Newobj, _emitter.ImportMethod(module, exceptionCtor));
-                il.Emit(OpCodes.Throw);
+                m.Body = new MethodBody(m);
+                m.Body.GetILProcessor().Emit(OpCodes.Ret);
             }
-            else il.Emit(OpCodes.Ret);
             holder.Methods.Add(m);
             return m;
         }
@@ -116,11 +160,7 @@ public sealed class BodyEmitter
             m.GenericParameters.Add(t);
             m.ReturnType = t;
             m.Parameters.Add(new ParameterDefinition("bits", ParameterAttributes.None, _emitter.Import(module, _model.Sigs.Primitive(Il2CppTypeEnum.I8))));
-            m.Body = new MethodBody(m);
-            ILProcessor il = m.Body.GetILProcessor();
-            il.Emit(OpCodes.Ldstr, "a number used as an object: what object it was is not known");
-            il.Emit(OpCodes.Newobj, _emitter.ImportMethod(module, exceptionCtor));
-            il.Emit(OpCodes.Throw);
+            Gap(m, il => il.Emit(OpCodes.Ldstr, "a number used as an object: what object it was is not known"));
             holder.Methods.Add(m);
             return m;
         }

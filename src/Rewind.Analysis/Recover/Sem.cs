@@ -34,10 +34,11 @@ internal sealed class SObjKlass(Node obj) : Sem
     public Node Object = obj;
 }
 
-/// <summary>Pointer to a class's static field block.</summary>
-internal sealed class SStatics(TypeSig type) : Sem
+/// <summary>Pointer to a class's static field block, or to the calling thread's block of its thread-local static fields.</summary>
+internal sealed class SStatics(TypeSig type, bool thread = false) : Sem
 {
     public TypeSig Type = type;
+    public bool Thread = thread;
 }
 
 /// <summary>The vtable entry that implements one slot of an interface for an object's run-time class.</summary>

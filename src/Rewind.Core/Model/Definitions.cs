@@ -150,7 +150,13 @@ public sealed class FieldDef
 
     public bool IsStatic => (Attrs & Static) != 0;
     public bool IsLiteral => (Attrs & Literal) != 0;
-    public bool IsThreadStatic => IsStatic && !IsLiteral && Offset == -1;
+    /// <summary>
+    /// A [ThreadStatic] field: its recorded offset is -1 (older versions: its place in the thread's block is not
+    /// recorded) or has the top bit set (the rest is its place in the block).
+    /// </summary>
+    public bool IsThreadStatic => IsStatic && !IsLiteral && Offset < 0;
+    /// <summary>The field's recorded place in the thread's block of its class's thread-local statics, or -1.</summary>
+    public int ThreadStaticOffset => IsThreadStatic && Offset != -1 ? Offset & 0x7FFFFFFF : -1;
 
     public override string ToString() => DeclaringType.ReflectionName + "::" + Name;
 }

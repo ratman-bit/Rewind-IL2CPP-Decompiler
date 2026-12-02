@@ -133,7 +133,7 @@ public static partial class InlineCopyFinder
             Array.Clear(slotOf);
             for (ulong at = f.Start; at + 4 <= f.End && image.IsMapped(at, 4); at += 4)
             {
-                A64Instruction ins = A64Decoder.Decode(image.U32(at), at);
+                A64Instruction ins = A64Decoder.DecodeAt(image, at);
                 if (ins.IsInvalid) break;
                 if (ins.Op == A64Op.Bl)
                 {

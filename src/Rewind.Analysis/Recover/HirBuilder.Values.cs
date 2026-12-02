@@ -148,6 +148,12 @@ public sealed partial class HirBuilder
                 HExpr a = Value(n.In[1]), b = Value(n.In[2]);
                 TypeSig? type = a.Type ?? b.Type;
                 if (a is HConst { Value: int or long } && b is not HConst && b.Type != null && !NoLowHalves) type = b.Type;
+                // A truth value on one side and a number computed from one on the other ("b ? n + 1 : n", where n
+                // started as a bool): the number. As a bool it would be cut back to 0 or 1 - in C#, not in IL.
+                if (!NoBoolCounts && IsBool(type) && IsBool(a.Type) != IsBool(b.Type) && (IsBool(a.Type) ? b : a) is var number &&
+                    number is not HConst { Value: 0 or 1 or 0L or 1L } && number.Type is PrimitiveSig && !IsFloat(number.Type) && !IsBool(number.Type) &&
+                    BitsOf(number.Type) is > 0 and <= 64)
+                    type = BitsOf(number.Type) <= 32 ? _int : number.Type;
                 if (type != null) { a = Coerce(a, type); b = Coerce(b, type); }
                 return new SVal(new HSelect(Condition(n.In[0]), a, b) { Type = type });
             }
@@ -447,6 +453,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoReferenceArithmetic = Environment.GetEnvironmentVariable("REWIND_NO_REFERENCE_ARITHMETIC") != null;
+    private static readonly bool NoBoolCounts = Environment.GetEnvironmentVariable("REWIND_NO_BOOL_COUNTS") != null;
     private static readonly bool NoObjectHash = Environment.GetEnvironmentVariable("REWIND_NO_OBJECT_HASH") != null;
     internal const string ReferenceArithmetic = "a reference used as a number";
 
@@ -1786,12 +1793,15 @@ public sealed partial class HirBuilder
             case SStatics st:
             {
                 if (a.Index != null) return new PUnknown("indexed static access");
-                foreach (FieldSlot kept in _p.Layouts.Statics(st.Type))
+                foreach (FieldSlot kept in st.Thread ? _p.Layouts.ThreadStatics(st.Type) : _p.Layouts.Statics(st.Type))
                 {
                     TypeSig ft = kept.Type;
                     int fs = kept.Size;
                     if (a.Offset < kept.Offset || a.Offset >= kept.Offset + Math.Max(1, fs)) continue;
                     var field = new HField { Object = null, Field = kept.Field, DeclaringType = st.Type, Type = ft };
+                    // More bytes than this field has, and other static fields in them: one access for several
+                    // fields side by side (two ints cleared with one eight-byte store).
+                    if (!NoStaticRuns && a.Offset == kept.Offset && size > Math.Max(1, fs) && StaticRun(st, a.Offset, size) is { } run) return run;
                     if (a.Offset == kept.Offset && (size < 0 || size == fs || !(ft.Definition is { IsValueType: true, IsEnum: false } && ft is not PrimitiveSig)))
                         return new PLocation(field, ft);
                     return FieldPlace(field, ft, (int)(a.Offset - kept.Offset), size);
@@ -2509,6 +2519,7 @@ public sealed partial class HirBuilder
                 CopyChunk(chunk, piece, n.Addr);
                 return;
             case PUnknown unknown:
+                if (!NoClearedStatics && ClearStatics(n, valueNode, size)) return;
                 // Bytes of a typed stack struct written as something that is no field of it: often other data
                 // in a reused slot.
                 if (unknown is PChunk && IsFrameAddress(n.In[0], out int misfit)) FrameConflicts.Add(misfit);
@@ -2520,6 +2531,102 @@ public sealed partial class HirBuilder
                 Emit(new HEval(new HOpaque("store" + size, Value(n.In[0]), Value(valueNode))), n.Addr);
                 return;
         }
+    }
+
+    private static readonly bool NoClearedStatics = Environment.GetEnvironmentVariable("REWIND_NO_CLEARED_STATICS") != null;
+    private static readonly bool NoStaticRuns = Environment.GetEnvironmentVariable("REWIND_NO_STATIC_RUNS") != null;
+
+    /// <summary>
+    /// The static fields of a class that lie in [offset, offset + size) of its static data, each wholly inside,
+    /// as the parts of one access (the bytes between them hold nothing); null when a field is only partly inside
+    /// or there are not at least two.
+    /// </summary>
+    private Place? StaticRun(SStatics statics, long offset, int size)
+    {
+        var leaves = new List<Part>();
+        foreach (FieldSlot slot in statics.Thread ? _p.Layouts.ThreadStatics(statics.Type) : _p.Layouts.Statics(statics.Type))
+        {
+            long from = slot.Offset, to = slot.Offset + Math.Max(1, slot.Size);
+            if (to <= offset || from >= offset + size) continue;
+            if (from < offset || to > offset + size || slot.Size <= 0) return null;
+            var field = new HField { Object = null, Field = slot.Field, DeclaringType = statics.Type, Type = slot.Type };
+            if (IsStructType(slot.Type))
+            {
+                if (!Leaves(field, slot.Type, 0, slot.Size, (int)(from - offset), leaves)) return null;
+            }
+            else leaves.Add(new Part((int)(from - offset), slot.Size, field));
+        }
+        if (leaves.Count < 2) return null;
+        leaves.Sort((x, y) => x.Offset.CompareTo(y.Offset));
+        for (int k = 1; k < leaves.Count; k++)
+            if (leaves[k].Offset < leaves[k - 1].Offset + leaves[k - 1].Size) return null;
+        return new PParts(leaves, size);
+    }
+
+    /// <summary>
+    /// Zero written over a run of a class's static fields in one store that begins inside the field before them:
+    /// the compiler clears small statics side by side with stores that overlap ("stur xzr, [x8, #84]" for two
+    /// ints, then "stur wzr, [x8, #91]" for the last byte of the second and the three flags after it). Every
+    /// field wholly inside is cleared. A field only partly inside is left alone when the statements just before
+    /// cleared it - the overlap writes again what is there - and otherwise the store is not taken apart.
+    /// </summary>
+    private bool ClearStatics(Node store, Node valueNode, int size)
+    {
+        if (!valueNode.IsConstValue(0) || size <= 0) return false;
+        AddressParts a = Decompose(store.In[0]);
+        if (a.BaseSem is not SStatics statics || a.Index != null || a.Base == null) return false;
+        long start = a.Offset, end = start + size;
+        var cleared = new List<FieldSlot>();
+        foreach (FieldSlot slot in statics.Thread ? _p.Layouts.ThreadStatics(statics.Type) : _p.Layouts.Statics(statics.Type))
+        {
+            long from = slot.Offset, to = slot.Offset + Math.Max(1, slot.Size);
+            if (to <= start || from >= end) continue;
+            if (from >= start && to <= end)
+            {
+                cleared.Add(slot);
+                continue;
+            }
+            if (!ClearedJustBefore(slot.Field)) return false;
+        }
+        if (cleared.Count == 0) return false;
+        foreach (FieldSlot slot in cleared.OrderBy(s => s.Offset))
+        {
+            var field = new HField { Object = null, Field = slot.Field, DeclaringType = statics.Type, Type = slot.Type };
+            HExpr zero;
+            if (slot.Size is 1 or 2 or 4 or 8 && !IsStructType(slot.Type))
+            {
+                Node none = _fn.NewNode(Op.Const, VTExtensions.IntOfBytes(slot.Size), null);
+                zero = ValueFor(none, slot.Type);
+            }
+            else zero = DefaultOf(slot.Type);
+            Emit(new HAssign(field, zero), store.Addr);
+        }
+        return true;
+    }
+
+    /// <summary>Whether the block's last statements, all of them stores of constants to static fields, include one that cleared <paramref name="field"/>.</summary>
+    private bool ClearedJustBefore(FieldDef field)
+    {
+        for (int k = _cur.Statements.Count - 1; k >= 0; k--)
+        {
+            if (_cur.Statements[k] is not HAssign { Target: HField { Object: null } target, Value: var value }) return false;
+            bool zero = value switch
+            {
+                HConst { Value: null } => true,
+                HConst { Value: bool b } => !b,
+                HConst { Value: float f } => BitConverter.SingleToInt32Bits(f) == 0,
+                HConst { Value: double d } => BitConverter.DoubleToInt64Bits(d) == 0,
+                HConst { Value: char c } => c == 0,
+                HConst { Value: IConvertible number } => Convert.ToDecimal(number) == 0,
+                HTypeExpr { Op: HTypeOp.Default } => true,
+                HConv { Operand: HConst { Value: IConvertible inner } } when inner is not (string or bool or float or double) => Convert.ToDecimal(inner) == 0,
+                _ => false,
+            };
+            if (ReferenceEquals(target.Field, field)) return zero;
+            // (Another static given a constant: nothing that could have changed this one.)
+            if (value is not (HConst or HTypeExpr { Op: HTypeOp.Default } or HConv { Operand: HConst })) return false;
+        }
+        return false;
     }
 
     /// <summary>

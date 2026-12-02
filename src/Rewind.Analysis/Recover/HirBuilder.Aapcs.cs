@@ -256,6 +256,11 @@ public sealed partial class HirBuilder
     private void FinishRegisterStruct(Node call, HExpr expr, ReturnKind kind, TypeSig returnType)
     {
         Dictionary<int, Node> projs = Projections(call);
+        // (The lifter knew nothing of this call and took x1 to be no result: the method is lifted again with
+        // this call giving two words - until then, what the code does with x1 is not this struct's second word.)
+        if (kind == ReturnKind.StructInRegisterPair && !projs.ContainsKey(CallResult.IntReturn2) && call.Op == Op.Call &&
+            _p.Layouts.SizeOf(returnType).Size > 8)
+            PairResultsMissing.Add(call.Addr);
         int[] wanted = kind == ReturnKind.StructInRegisterPair ? [CallResult.IntReturn, CallResult.IntReturn2] : [.. FloatResultLane0, .. FloatResultLane1];
         if (!wanted.Any(w => projs.TryGetValue(w, out Node? p) && IsUsed(p)))
         {

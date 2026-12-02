@@ -156,7 +156,7 @@ public sealed class KlassLayout
             ulong testedAt = 0;
             for (ulong at = f.Start; at + 4 <= f.End && image.IsMapped(at, 4); at += 4)
             {
-                Arm64.A64Instruction ins = Arm64.A64Decoder.Decode(image.U32(at), at);
+                Arm64.A64Instruction ins = Arm64.A64Decoder.DecodeAt(image, at);
                 if (ins.IsInvalid) break;
                 if (ins.Op == Arm64.A64Op.Ldr && !ins.Vector && !ins.Signed && ins.Mode == Arm64.A64Mode.Offset && ins.Rd < 31 &&
                     ins.Rn < 31 && ins.Imm is >= 0 && ins.Imm < span)
@@ -381,7 +381,7 @@ public sealed class DefaultsTable
             int sinceCall = int.MaxValue;
             for (ulong at = section.Va; at + 4 <= section.End && image.IsMapped(at, 4); at += 4)
             {
-                Arm64.A64Instruction ins = Arm64.A64Decoder.Decode(image.U32(at), at);
+                Arm64.A64Instruction ins = Arm64.A64Decoder.DecodeAt(image, at);
                 if (sinceCall != int.MaxValue) sinceCall++;
                 switch (ins.Op)
                 {

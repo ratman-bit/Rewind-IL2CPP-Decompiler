@@ -20,6 +20,33 @@ public static partial class A64Decoder
         return r == 31 ? A64Instruction.Sp : r;
     }
 
+    /// <summary>
+    /// The instruction a function has at an address. This is the word there, except where the linker moved it away:
+    /// its fixes for the Cortex-A53 errata 843419 and 835769 put one instruction (a load or store with a plain
+    /// offset, or a multiply-add) into a two-instruction patch outside the function, "the instruction; b back", and
+    /// leave a branch to the patch in its place. The instruction does not depend on where it stands, so it is read
+    /// as if it had stayed.
+    /// </summary>
+    public static A64Instruction DecodeAt(Rewind.Binary.NativeImage image, ulong address)
+    {
+        uint w = image.U32(address);
+        if ((w & 0xFC000000) == 0x14000000)
+        {
+            ulong patch = address + (ulong)(SignExtend(w & 0x03FFFFFF, 26) << 2);
+            if (patch != address && image.TrySpan(patch, 8, out ReadOnlySpan<byte> bytes))
+            {
+                uint moved = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+                uint back = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[4..]);
+                bool movable = (moved & 0x3B000000) == 0x39000000   // load/store, unsigned offset
+                               || (moved & 0x7F000000) == 0x1B000000; // multiply-add and its kin
+                if (movable && (back & 0xFC000000) == 0x14000000 &&
+                    patch + 4 + (ulong)(SignExtend(back & 0x03FFFFFF, 26) << 2) == address + 4)
+                    return Decode(moved, address);
+            }
+        }
+        return Decode(w, address);
+    }
+
     public static A64Instruction Decode(uint w, ulong address)
     {
         var i = new A64Instruction { Address = address, Word = w, Op = A64Op.Invalid };
@@ -610,6 +637,33 @@ public static partial class A64Decoder
                 default: return false;
             }
             if (i.FpSize == 0 && i.Op is not (A64Op.FMovToGpHigh or A64Op.FMovFromGpHigh)) i.Op = A64Op.Invalid;
+            return true;
+        }
+        if (!Bit(w, 21) && Bits(w, 30, 29) == 0)
+        {
+            // conversion between floating point and fixed point: the integer is the value times 2^Amount
+            uint rmode = Bits(w, 20, 19), opcode = Bits(w, 18, 16), scale = Bits(w, 15, 10);
+            bool wide = Bit(w, 31);
+            byte fp = FpSizeOf(ptype);
+            if (fp is 0 or 2 || (!wide && scale < 32)) return false;
+            A64Op op;
+            bool signed;
+            switch (rmode, opcode)
+            {
+                case (0, 2): (op, signed) = (A64Op.Scvtf, true); break;
+                case (0, 3): (op, signed) = (A64Op.Ucvtf, false); break;
+                case (3, 0): (op, signed) = (A64Op.FCvtToInt, true); break;
+                case (3, 1): (op, signed) = (A64Op.FCvtToInt, false); break;
+                default: return false;
+            }
+            i.Op = op;
+            i.Signed = signed;
+            i.Is64 = wide;
+            i.FpSize = fp;
+            i.Rd = (byte)Bits(w, 4, 0);
+            i.Rn = (byte)Bits(w, 9, 5);
+            i.Amount = (byte)(64 - scale);
+            if (op == A64Op.FCvtToInt) i.Imm = (long)A64Rounding.Zero;
             return true;
         }
         if (Bit(w, 31) || Bit(w, 29) || !Bit(w, 21)) return false;

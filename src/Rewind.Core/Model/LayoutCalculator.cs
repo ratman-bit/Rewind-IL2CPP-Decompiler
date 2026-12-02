@@ -188,6 +188,37 @@ public sealed class LayoutCalculator
     }
 
     /// <summary>
+    /// Where a type's thread-local static fields are in the block each thread has for them. Newer versions record
+    /// the places (for type definitions); where they are not recorded, they are those of the C++ struct the
+    /// generated code keeps these fields in: one after another in the order they are declared, each aligned as
+    /// its type is.
+    /// </summary>
+    public List<FieldSlot> ThreadStatics(TypeSig sig)
+    {
+        var slots = new List<FieldSlot>();
+        TypeDef? def = sig.Definition;
+        if (def == null) return slots;
+        TypeSig[] typeArgs = sig is GenericInstSig g ? g.Arguments : [];
+        bool recorded = def.GenericParameters.Length == 0;
+        int offset = 0;
+        foreach (FieldDef f in def.Fields)
+        {
+            if (!f.IsThreadStatic) continue;
+            TypeSig type = typeArgs.Length != 0 ? _model.Sigs.Substitute(f.Type, typeArgs, []) : f.Type;
+            var (size, align, known) = SizeOf(type);
+            int at = f.ThreadStaticOffset;
+            if (!recorded || at < 0)
+            {
+                if (!known) break; // (what follows a field of unknown size has no known place)
+                at = AlignUp(offset, align);
+            }
+            offset = at + size;
+            slots.Add(new FieldSlot(f, type, at, size));
+        }
+        return slots;
+    }
+
+    /// <summary>
     /// Runs the computed layout on a type definition that also has recorded offsets, so the two can be compared.
     /// </summary>
     public TypeLayout Recompute(TypeDef def) => Compute(def, []);

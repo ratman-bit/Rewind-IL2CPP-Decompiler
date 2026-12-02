@@ -166,6 +166,17 @@ compiles: `__Rewind.Reference<T>(number)` where a value whose type wasn't found 
 (C# can't declare one without a place). The markers are a small class in each rebuilt assembly, written to
 `__Rewind.cs` with the rest of the source.
 
+Run, a gap throws `NotSupportedException` with its text: one gap in a static constructor or an `Update` stops
+the class it is in. To let rebuilt code run on past its gaps, set `__Rewind.Handler` (an `Action<string>`; each
+assembly has its own `__Rewind`). A gap then hands it its text and goes on with the default value of what it
+stands for. What runs after that is no longer what the game does there, so this is for seeing how far the
+recovered code gets, not for trusting the result.
+
+A P/Invoke declaration (`[DllImport]`) gets its library and entry point back. The metadata keeps neither; the
+wrapper IL2CPP generates for the declaration names both, and Rewind reads them from there (x64 and ARM64). A
+declaration the build links directly gets the name of the function it is linked to. This matters most where a
+tool has renamed the methods: the method's name is then no longer the entry point.
+
 Rewind keeps every name exactly as the game's metadata has it. Some of those names can't be written in C#: the
 ones the C# compiler makes up for what it generates (`<>1__state`, `<Count>k__BackingField`), and whatever a
 renaming tool turned a game's names into. Source with such names reads, but doesn't compile. `--sanitize-names`
@@ -234,12 +245,12 @@ gap marked.
 
 | Unity version | Metadata | Method addresses against debug symbols | Complete bodies, the project's own assembly | Complete bodies, whole game |
 | --- | --- | --- | --- | --- |
-| 2020.3.49f1 | v27.1 | 106,376 of 106,376 | 508 of 514 (98.8%) | 92,767 of 95,857 (96.8%) |
-| 2021.3.45f2 | v31 | 117,312 of 117,312 | 506 of 514 (98.4%) | 101,340 of 105,241 (96.3%) |
-| 2022.3.62f3 | v31.1 | 125,112 of 125,112 | 508 of 516 (98.4%) | 108,634 of 112,687 (96.4%) |
-| 6000.0.85f2 | v31.1 | 136,870 of 136,870 | 506 of 514 (98.4%) | 117,935 of 123,449 (95.5%) |
-| 6000.2.9f1 | v31.1 | 138,340 of 138,340 | 508 of 516 (98.4%) | 119,243 of 124,794 (95.6%) |
-| 6000.3.12f1 | v39 | 146,603 of 146,603 | 508 of 516 (98.4%) | 126,158 of 132,027 (95.6%) |
+| 2020.3.49f1 | v27.1 | 106,376 of 106,376 | 508 of 514 (98.8%) | 92,891 of 95,857 (96.9%) |
+| 2021.3.45f2 | v31 | 117,312 of 117,312 | 506 of 514 (98.4%) | 101,463 of 105,241 (96.4%) |
+| 2022.3.62f3 | v31.1 | 125,112 of 125,112 | 508 of 516 (98.4%) | 108,757 of 112,687 (96.5%) |
+| 6000.0.85f2 | v31.1 | 136,870 of 136,870 | 506 of 514 (98.4%) | 118,074 of 123,449 (95.6%) |
+| 6000.2.9f1 | v31.1 | 138,340 of 138,340 | 508 of 516 (98.4%) | 119,382 of 124,794 (95.7%) |
+| 6000.3.12f1 | v39 | 146,603 of 146,603 | 508 of 516 (98.4%) | 126,299 of 132,027 (95.7%) |
 
 The whole game includes Unity's and .NET's own class libraries, which is most of the code.
 
@@ -251,8 +262,8 @@ collection). The 6000.3.12f1 library is an earlier one, built from another proje
 project's builds were new to it. None of the six libraries made a wrong identification on a build it wasn't
 built from.
 
-Bodies in those held-out builds are a different matter: Master builds recover fewer. 85.6% to 86.3% of the
-whole game is complete in the five Master builds optimized for size, and 86.6% in the 2020.3 one.
+Bodies in those held-out builds are a different matter: Master builds recover fewer. 85.4% to 86.6% of the
+whole game is complete in the five Master builds optimized for size, and 88.0% in the 2020.3 one.
 
 The behavior check gives the same picture on every version. On 6000.3.12f1, 163 of the project's 179
 comparable methods behave exactly like the original, and the other versions are within three methods of
@@ -262,9 +273,9 @@ limit. The rest are real differences: exception handling, generic code, async me
 string methods.
 
 Without a library for its own version, a game is read with whichever other library recognizes most of its
-runtime. Taking each game's own library away left 76.2% of the 2020.3.49f1 game complete instead of 96.8%,
-92.1% instead of 96.3% for 2021.3.45f2 and 94.7% instead of 96.4% for 2022.3.62f3. For the three Unity 6
-versions it made next to no difference (8 methods at most).
+runtime. Taking each game's own library away left 77.1% of the 2020.3.49f1 game complete instead of 96.9%,
+and 94.8% instead of 96.5% for 2022.3.62f3. For 2021.3.45f2 it made little difference (96.2% instead of
+96.4%), and for the three Unity 6 versions next to none (8 methods at most).
 
 ### Android (ARM64)
 
@@ -278,22 +289,37 @@ two libraries, applied to the other version's build, made no wrong identificatio
 | What was checked | Android ARM64 | The same project for Windows x64 |
 | --- | --- | --- |
 | Complete bodies, the project's own assembly | 502 of 516 (97.3%) | 508 of 516 (98.4%) |
-| Complete bodies, whole game | 124,313 of 130,615 (95.2%) | 126,158 of 132,027 (95.6%) |
+| Complete bodies, whole game | 125,062 of 130,615 (95.7%) | 126,299 of 132,027 (95.7%) |
 | Behavior check: comparable methods that behave exactly like the original | 162 of 179 | 163 of 179 |
 
 Most of what is left on ARM64 the x64 build has as well (fully shared generic code, code inlined from other
-classes). On top of that come stack buffers handed around as pointers, small private copies of methods that refer
-to nothing of their own (so nothing tells which method they copy), and calls whose object clang stopped passing
-because the method never reads it.
+classes). On top of that come stack buffers handed around as pointers, and calls whose object clang stopped
+passing because the method never reads it.
+
+clang also keeps private copies of small methods next to their callers, which no table lists. Rewind tells
+which method such a copy is by reading it as each method that refers to the same things: it is that method's
+copy when it recovers to the method's own statements, one for one. Checked against this build's symbols, 45 of
+the 47 copies found that way are the method the symbol names; the other two are a method with the same
+statements on another struct. A call is only written as a call of the method when what it is called on fits
+the method (an object of unknown class doesn't), so a copy can still be left as a gap.
 
 A real game shows what happens without a library that fits. An Android ARM64 game, decompiled with its
 developer's permission and called "Generic Game" here, was built with a Unity version Rewind had no Android
 library for when this was measured. The 6000.3.12f1 library recognized most of its runtime, but not two functions that nearly every
 method calls: the one a failed bounds check calls, and the metadata initializer. With those two unknown, 140,699
 of the 162,306 bodies in the game's own assembly came out complete (86.7%). Rewind now finds both by the way the
-game's code uses them, and 154,977 are complete (95.5%). On the test builds, where a library names these
-functions, finding them by their use picks the same ones. Most of what is still open in that game is SIMD code,
-calls to runtime functions the library didn't recognize, and data read from fixed addresses.
+game's code uses them, and 154,977 were complete (95.5%). On the test builds, where a library names these
+functions, finding them by their use picks the same ones.
+
+That game's binary is many times the size of the test builds', and it showed things they don't have. The
+linker moves single instructions out of functions there (its fix for a processor erratum), which read as jumps
+to unknown code. Addresses that the compiler builds in two steps were not put together inside loops. Calls that
+return a `Vector3` or a `Color` through a pointer lost all but the first component - in some bodies that counted
+as complete, the rest had been filled with zeros. With those fixed, more SIMD instructions read, the private
+copies described above and `[ThreadStatic]` fields, 158,289 of the 162,306 bodies are complete (97.5%), and no
+body that was complete before is incomplete now. What is still open there is mostly calls on objects the code
+did not keep, addresses whose base has no known type, stack buffers used as data, and exception handling that
+could not be rebuilt.
 
 ## What it can't do yet
 
@@ -321,8 +347,8 @@ calls to runtime functions the library didn't recognize, and data read from fixe
   libraries was tried on the other five versions' test games: 29 of the 30 pairings had no wrong
   identification, and one had a single wrong one (the 6000.3.12f1 library on the 2020.3.49f1 game).
 - Builds made with the Master compiler configuration come out worse than Release builds. Of the 6000.2.9f1
-  test game's bodies, 85.6% are complete for a Master build optimized for size (86.9% for a plain Master
-  build), against 95.6% for a Release build and 93.0% for a Release build optimized for size.
+  test game's bodies, 85.4% are complete for a Master build optimized for size (86.7% for a plain Master
+  build), against 95.7% for a Release build and 93.1% for a Release build optimized for size.
 - Code generated by Unity 2020.3 leaves a `finally` block by a number it keeps on the stack. In large
   methods with several `try` blocks Rewind often can't follow that, and those methods are marked as gaps.
 - Metadata versions other than 27.1, 31, 31.1 and 39 are written from the format's history but haven't been
@@ -334,8 +360,8 @@ Rewind names the runtime functions a game's code calls most without any library:
 exports, and by the part each function plays in the game's own code (what it is handed, what is done with what
 it returns, what test leads to the call). That is what it falls back on for everything a library doesn't name,
 and with `--signatures none` it uses nothing else. Without any library, 458 of the Windows test project's 516
-bodies come out complete (508 with its library), 466 of the Android one's (502 with), and 89.6% of the real
-Android game's own assembly (95.5% with). On the 25 test builds that have a library, no function was named
+bodies come out complete (508 with its library), 466 of the Android one's (502 with), and 91.2% of the real
+Android game's own assembly (97.5% with). On the 25 test builds that have a library, no function was named
 differently from what the library says. A library still gives the best result, because it also names the
 functions that are called too rarely, or in too many forms, to be told by their use.
 

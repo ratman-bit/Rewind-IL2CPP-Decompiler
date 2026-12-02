@@ -309,6 +309,33 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
     {
         if (type.GenericParameters.Length == 0) return TemplatesOf(type, level);
         if (NoGenerics || instance is not GenericInstSig g || !ReferenceEquals(g.Definition, type) || g.ContainsGenericParameter) return [];
+        return OneMaker(g, () => GenericTemplatesOf(type, g));
+    }
+
+    /// <summary>
+    /// A list of templates, made by one thread for all of them (see RecoveryCache.Begin): one that finds it being
+    /// made waits for it and looks again. (While a recovery for another's use is under way nothing is kept.)
+    /// </summary>
+    private List<Template> OneMaker(object key, Func<List<Template>> make)
+    {
+        if (!pipeline.NothingUnderWay) return make();
+        while (true)
+        {
+            if (Made(key, out List<Template>? known)) return known!;
+            if (!pipeline.Kept.Begin(key, out RecoveryCache.Making? mine)) continue;
+            try
+            {
+                return make();
+            }
+            finally
+            {
+                pipeline.Kept.End(key, mine);
+            }
+        }
+    }
+
+    private List<Template> GenericTemplatesOf(TypeDef type, GenericInstSig g)
+    {
         if (Made(g, out List<Template>? known)) return known!;
         var list = new List<Template>();
         long started = RecoveryStats.Begin();
@@ -353,7 +380,9 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
     /// The methods of a class as their code reads: each as its statements stand, and each also with the private
     /// methods of its class put back that it has pasted in. In the order of the class's methods.
     /// </summary>
-    private List<Template> PlainTemplatesOf(TypeDef type)
+    private List<Template> PlainTemplatesOf(TypeDef type) => OneMaker((type, -1), () => MakePlainTemplates(type));
+
+    private List<Template> MakePlainTemplates(TypeDef type)
     {
         if (Made((type, -1), out List<Template>? known)) return known!;
         var list = new List<Template>();
@@ -417,6 +446,11 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
     private List<Template> TemplatesOf(TypeDef type, int level)
     {
         if (NoFlows || NoPutBack) level = 0;
+        return OneMaker((type, level), () => MakeTemplates(type, level));
+    }
+
+    private List<Template> MakeTemplates(TypeDef type, int level)
+    {
         if (Made((type, level), out List<Template>? known)) return known!;
         var list = new List<Template>(PlainTemplatesOf(type));
         if (level > 0)

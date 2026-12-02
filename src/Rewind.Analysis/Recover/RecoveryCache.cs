@@ -74,4 +74,78 @@ internal sealed class RecoveryCache
     }
 
     public int Count => Methods.Count + Instances.Count + Constructors.Count;
+
+    // ---- one maker at a time ------------------------------------------------------------------------------------
+    //
+    // The threads recover neighbouring methods, which ask for the same things at the same time (their class's
+    // templates, its accessors' bodies). Each made its own and kept the first one done - the same as the others,
+    // by the rule above - so all but one were made for nothing. Now a thread that finds something being made by
+    // another waits for it and then looks again. What it finds is what it would have got: the one kept first.
+    //
+    // A thread waits only for something asked for further down than what it is making itself (a recovery for
+    // another's use with less depth left, the templates of a lower level, or a body), so no two threads wait for
+    // each other. Should one wait long all the same, it makes the thing itself, as before.
+
+    internal sealed class Making
+    {
+        public readonly int Thread = Environment.CurrentManagedThreadId;
+        public bool Done;
+    }
+
+    private readonly ConcurrentDictionary<object, Making> _making = new();
+
+    private static readonly bool NoOneMaker = Environment.GetEnvironmentVariable("REWIND_NO_ONE_MAKER") != null;
+
+    /// <summary>How long a thread waits for another to make something before it makes it itself.</summary>
+    private const int Patience = 30_000;
+
+    /// <summary>
+    /// Before making what is to be kept under <paramref name="key"/>: true when this thread is to make it (with
+    /// <paramref name="mine"/> to hand to <see cref="End"/> once it is kept), false when another thread made it
+    /// in the meantime - look again.
+    /// </summary>
+    public bool Begin(object key, out Making? mine)
+    {
+        mine = null;
+        if (NoOneMaker) return true;
+        var making = new Making();
+        Making current = _making.GetOrAdd(key, making);
+        if (ReferenceEquals(current, making))
+        {
+            mine = making;
+            return true;
+        }
+        // (Asked for again inside its own making: made again, as it always was.)
+        if (current.Thread == making.Thread) return true;
+        long until = Environment.TickCount64 + Patience;
+        long began = RecoveryStats.On ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+        bool done = true;
+        lock (current)
+        {
+            while (!current.Done)
+            {
+                long left = until - Environment.TickCount64;
+                if (left <= 0)
+                {
+                    done = false;
+                    break;
+                }
+                Monitor.Wait(current, (int)left);
+            }
+        }
+        if (RecoveryStats.On) RecoveryStats.Waited(System.Diagnostics.Stopwatch.GetTimestamp() - began, !done);
+        return !done;
+    }
+
+    /// <summary>What was begun with <see cref="Begin"/> is kept now (or nothing will be): whoever waits for it looks again.</summary>
+    public void End(object key, Making? mine)
+    {
+        if (mine == null) return;
+        _making.TryRemove(new KeyValuePair<object, Making>(key, mine));
+        lock (mine)
+        {
+            mine.Done = true;
+            Monitor.PulseAll(mine);
+        }
+    }
 }

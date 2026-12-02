@@ -781,12 +781,34 @@ public sealed class MethodPipeline
             return null;
         }
         int left = _left - 1; // how deep what is asked for may ask in turn
-        if (kept != null &&
-            ((kept.TryGetValue((key, RecoveryCache.Whole), out RecoveryCache.Body? known) && known.Used <= left) || kept.TryGetValue((key, left), out known)))
+        var shared = kept as System.Collections.Concurrent.ConcurrentDictionary<(TKey Key, int Left), RecoveryCache.Body>;
+        RecoveryCache.Making? mine = null;
+        while (true)
         {
-            Note(outer, known.Used, known.Cut);
-            return known.Statements;
+            if (kept != null &&
+                ((kept.TryGetValue((key, RecoveryCache.Whole), out RecoveryCache.Body? known) && known.Used <= left) || kept.TryGetValue((key, left), out known)))
+            {
+                Note(outer, known.Used, known.Cut);
+                return known.Statements;
+            }
+            // (Made by one thread for all of them: one that finds it being made waits, and looks again.)
+            if (shared == null || Kept.Begin((key, left), out mine)) break;
         }
+        try
+        {
+            return Make(kept, shared, key, kind, recover, outer, left);
+        }
+        finally
+        {
+            Kept.End((key, left), mine);
+        }
+    }
+
+    private HMethod? Make<TKey>(IDictionary<(TKey Key, int Left), RecoveryCache.Body>? kept,
+        System.Collections.Concurrent.ConcurrentDictionary<(TKey Key, int Left), RecoveryCache.Body>? shared, TKey key, RecoveryStats.Kind kind,
+        Func<HMethod?> recover, Asking? outer, int left)
+        where TKey : notnull
+    {
         var asking = new Asking();
         _asking.Add(asking);
         _left = left;
@@ -813,7 +835,7 @@ public sealed class MethodPipeline
         var made = new RecoveryCache.Body(body, asking.Used, asking.Cut);
         if (RecoveryCache.Check && body != null) made.Text = HirPrinter.Print(body);
         (TKey, int) at = (key, asking.Cut ? left : RecoveryCache.Whole);
-        if (kept is System.Collections.Concurrent.ConcurrentDictionary<(TKey Key, int Left), RecoveryCache.Body> shared) return shared.GetOrAdd(at, made).Statements;
+        if (shared != null) return shared.GetOrAdd(at, made).Statements;
         kept[at] = made;
         return body;
     }

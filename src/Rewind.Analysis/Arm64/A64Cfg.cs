@@ -79,7 +79,7 @@ public sealed class A64Cfg
                     work.Clear();
                     break;
                 }
-                A64Instruction ins = A64Decoder.Decode(image.U32(ip), ip);
+                A64Instruction ins = A64Decoder.DecodeAt(image, ip);
                 instructions[ip] = ins;
                 ulong next = ip + 4;
                 switch (ins.Op)
@@ -146,7 +146,7 @@ public sealed class A64Cfg
                         // A call that cannot return: known as such, followed by a trap, or the last thing before
                         // the next function (nothing to return to).
                         bool noReturn = (ins.Op == A64Op.Bl && context.IsNoReturn(ins.Target)) || next >= limit ||
-                                        (next < limit && A64Decoder.Decode(image.U32(next), next).Op is A64Op.Brk or A64Op.Udf);
+                                        (next < limit && A64Decoder.DecodeAt(image, next).Op is A64Op.Brk or A64Op.Udf);
                         if (noReturn)
                         {
                             ends[ip] = (BlockEnd.NoReturnCall, []);

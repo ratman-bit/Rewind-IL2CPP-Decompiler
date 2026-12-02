@@ -43,7 +43,7 @@ public static class NearCopyFinder
             if (!model.MethodsByAddress.ContainsKey(f.Start) && !model.InstsByAddress.ContainsKey(f.Start)) continue;
             for (ulong at = f.Start; at + 4 <= f.End && image.IsMapped(at, 4); at += 4)
             {
-                A64Instruction ins = A64Decoder.Decode(image.U32(at), at);
+                A64Instruction ins = A64Decoder.DecodeAt(image, at);
                 // (A call, or a jump out of the function: a tail call.)
                 bool call = ins.Op == A64Op.Bl || (ins.Op == A64Op.B && (ins.Target < f.Start || ins.Target >= f.End));
                 if (!call || callees.Contains(ins.Target)) continue;

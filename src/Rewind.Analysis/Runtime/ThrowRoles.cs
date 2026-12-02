@@ -155,7 +155,7 @@ public static class ThrowRoles
         int count = (int)(length / 4);
         if (count <= 0 || !image.IsMapped(start, count * 4)) return;
         var body = new A64Instruction[count];
-        for (int k = 0; k < count; k++) body[k] = A64Decoder.Decode(image.U32(start + (ulong)k * 4), start + (ulong)k * 4);
+        for (int k = 0; k < count; k++) body[k] = A64Decoder.DecodeAt(image, start + (ulong)k * 4);
         A64Instruction? At(ulong address) => address >= start && address < start + (ulong)count * 4 && (address & 3) == 0 ? body[(address - start) / 4] : null;
         // The call a failing check leads to: the first instruction on that side, or behind a move or two that set
         // nothing the callee is handed (clang now and then keeps a register's value across it).

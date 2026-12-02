@@ -20,6 +20,33 @@ public static partial class A64Decoder
         return r == 31 ? A64Instruction.Sp : r;
     }
 
+    /// <summary>
+    /// The instruction a function has at an address. This is the word there, except where the linker moved it away:
+    /// its fixes for the Cortex-A53 errata 843419 and 835769 put one instruction (a load or store with a plain
+    /// offset, or a multiply-add) into a two-instruction patch outside the function, "the instruction; b back", and
+    /// leave a branch to the patch in its place. The instruction does not depend on where it stands, so it is read
+    /// as if it had stayed.
+    /// </summary>
+    public static A64Instruction DecodeAt(Rewind.Binary.NativeImage image, ulong address)
+    {
+        uint w = image.U32(address);
+        if ((w & 0xFC000000) == 0x14000000)
+        {
+            ulong patch = address + (ulong)(SignExtend(w & 0x03FFFFFF, 26) << 2);
+            if (patch != address && image.TrySpan(patch, 8, out ReadOnlySpan<byte> bytes))
+            {
+                uint moved = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+                uint back = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes[4..]);
+                bool movable = (moved & 0x3B000000) == 0x39000000   // load/store, unsigned offset
+                               || (moved & 0x7F000000) == 0x1B000000; // multiply-add and its kin
+                if (movable && (back & 0xFC000000) == 0x14000000 &&
+                    patch + 4 + (ulong)(SignExtend(back & 0x03FFFFFF, 26) << 2) == address + 4)
+                    return Decode(moved, address);
+            }
+        }
+        return Decode(w, address);
+    }
+
     public static A64Instruction Decode(uint w, ulong address)
     {
         var i = new A64Instruction { Address = address, Word = w, Op = A64Op.Invalid };

@@ -62,7 +62,7 @@ public sealed partial class A64Lifter
     {
         for (int hop = 0; hop < 4 && _image.IsMapped(pad, 4); hop++)
         {
-            A64Instruction first = A64Decoder.Decode(_image.U32(pad), pad);
+            A64Instruction first = A64Decoder.DecodeAt(_image, pad);
             if (first.Op != A64Op.B) break;
             pad = first.Target;
         }
@@ -78,7 +78,7 @@ public sealed partial class A64Lifter
     {
         for (ulong at = site.Start; at < site.End && _image.IsMapped(at, 4); at += 4)
         {
-            A64Instruction i = A64Decoder.Decode(_image.U32(at), at);
+            A64Instruction i = A64Decoder.DecodeAt(_image, at);
             if (i.IsCall && !IsUnwindCall(i)) return true;
         }
         return false;
@@ -93,7 +93,7 @@ public sealed partial class A64Lifter
         ulong at = start;
         for (int k = 0; k < 24 && _image.IsMapped(at, 4); k++, at += 4)
         {
-            A64Instruction i = A64Decoder.Decode(_image.U32(at), at);
+            A64Instruction i = A64Decoder.DecodeAt(_image, at);
             bool part = (i.Op == A64Op.SubImm && !i.SetFlags && i.Rd == A64Instruction.Sp && i.Rn == A64Instruction.Sp) ||
                         (i.Op is A64Op.Stp or A64Op.Str && i.Rn == A64Instruction.Sp) ||
                         (i.Op == A64Op.AddImm && !i.SetFlags && i.Rd == 29 && i.Rn == A64Instruction.Sp) ||

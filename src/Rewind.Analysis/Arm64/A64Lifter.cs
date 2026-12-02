@@ -792,8 +792,20 @@ public sealed partial class A64Lifter : IMachineLifter
         return inputs.ToArray();
     }
 
-    private void AfterCall(Node call, CallShape? shape, CallReturn returns)
+    /// <summary>
+    /// Calls (by the address of the call instruction) known to give a result in x0 and x1 although nothing about
+    /// them was known when lifting: the method a call through a pointer, or a private copy, turned out to call
+    /// returns a struct of two words. Set by the method pipeline around a second lift of a method.
+    /// </summary>
+    [ThreadStatic] internal static HashSet<ulong>? PairResultCalls;
+
+    private void AfterCall(Node call, CallShape? shape, CallReturn returns, ulong at)
     {
+        if (shape == null && PairResultCalls != null && PairResultCalls.Contains(at))
+        {
+            shape = new CallShape { IntResults = 2, FloatResults = 4, Returns = CallReturn.Unknown };
+            returns = CallReturn.Integer;
+        }
         Node Proj(int which, VT type)
         {
             Node p = _b.Raw(Op.Proj, type, call);
@@ -852,7 +864,7 @@ public sealed partial class A64Lifter : IMachineLifter
         Node[] inputs = CaptureArguments(info, shape, indirect);
         Node call = _b.Raw(tail ? Op.TailCall : Op.Call, VT.None, inputs);
         call.Aux = info;
-        if (!tail) AfterCall(call, shape, returns);
+        if (!tail) AfterCall(call, shape, returns, i.Address);
     }
 
     private Node Intrinsic(string name, VT type, params Node[] inputs)

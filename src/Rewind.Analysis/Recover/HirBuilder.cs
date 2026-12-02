@@ -182,6 +182,8 @@ public sealed partial class HirBuilder
     /// </summary>
     /// <summary>Stack offsets whose memory looked like two different things (for StackSplitting).</summary>
     public HashSet<int> FrameConflicts { get; } = [];
+    /// <summary>Calls (by instruction address) that return a struct in x0 and x1 where only x0 was lifted as their result (see FinishRegisterStruct).</summary>
+    public HashSet<ulong> PairResultsMissing { get; } = [];
 
     /// <summary>Stack slots of a bool that are given or handed on as another number (a subset of FrameConflicts).</summary>
     public HashSet<int> BoolSlotConflicts { get; } = [];

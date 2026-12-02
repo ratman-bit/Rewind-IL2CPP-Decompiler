@@ -937,9 +937,31 @@ public sealed class MethodPipeline
     private static readonly bool NoAssumedReach = Environment.GetEnvironmentVariable("REWIND_NO_ASSUMED_REACH") != null;
     private static readonly bool NoUntakenInputs = Environment.GetEnvironmentVariable("REWIND_NO_UNTAKEN_INPUTS") != null;
 
+    private static readonly bool NoPairResults = Environment.GetEnvironmentVariable("REWIND_NO_PAIR_RESULTS") != null;
+
     private HMethod BuildCoreOf(LiftedMethod lifted)
     {
         (HirBuilder builder, HMethod result) = BuildRounds(lifted);
+        // A call the lifter knew nothing about that gives a struct in x0 and x1: x1 was taken to hold nothing
+        // after it, and what the code did with it (store it, pass it on) became nothing too. Lifted again, the
+        // call gives both words.
+        if (!NoPairResults && builder.PairResultsMissing.Count != 0 && lifted.Function.Regs.SharedPositions == false)
+        {
+            HashSet<ulong>? before = Arm64.A64Lifter.PairResultCalls;
+            var calls = new HashSet<ulong>(builder.PairResultsMissing);
+            if (before != null) calls.UnionWith(before);
+            Arm64.A64Lifter.PairResultCalls = calls;
+            try
+            {
+                LiftedMethod again = Lift(lifted.Method, lifted.ClassArguments, lifted.MethodArguments, lifted.Function.Address);
+                (lifted.Function, lifted.Abi, lifted.Normalization, lifted.Frame) = (again.Function, again.Abi, again.Normalization, again.Frame);
+            }
+            finally
+            {
+                Arm64.A64Lifter.PairResultCalls = before;
+            }
+            (builder, result) = BuildRounds(lifted);
+        }
         // Code for two classes merged because their fields sit at the same offsets: un-merge and build again.
         for (int round = 0; round < 2 && builder.MergedObjects.Count != 0; round++)
         {

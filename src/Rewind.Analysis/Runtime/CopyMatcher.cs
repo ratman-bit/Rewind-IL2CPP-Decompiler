@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Security.Cryptography;
 using Iced.Intel;
@@ -43,7 +44,22 @@ public static partial class CopyMatcher
         return new UInt128(BinaryPrimitives.ReadUInt64LittleEndian(digest), BinaryPrimitives.ReadUInt64LittleEndian(digest[8..]));
     }
 
-    private static Body? Describe(ProgramAnalysis program, IncrementalHash hash, ulong address, ulong imageSpan)
+    /// <summary>What Finish gives for a hash that was handed exactly these bytes since it was last reset.</summary>
+    private static UInt128 Digest(ReadOnlySpan<byte> bytes)
+    {
+        Span<byte> digest = stackalloc byte[32];
+        SHA256.HashData(bytes, digest);
+        return new UInt128(BinaryPrimitives.ReadUInt64LittleEndian(digest), BinaryPrimitives.ReadUInt64LittleEndian(digest[8..]));
+    }
+
+    private static void Put(ArrayBufferWriter<byte> data, ReadOnlySpan<byte> bytes)
+    {
+        bytes.CopyTo(data.GetSpan(bytes.Length));
+        data.Advance(bytes.Length);
+    }
+
+    /// <summary>A function as it is compared. What its code is hashed from goes to <paramref name="data"/>; Body.Code is for the caller to set.</summary>
+    private static Body? Describe(ProgramAnalysis program, ArrayBufferWriter<byte> data, ulong address, ulong imageSpan)
     {
         NativeImage image = program.Model.Image;
         X64Cfg cfg = X64Cfg.Build(program.Context, address);
@@ -74,7 +90,7 @@ public static partial class CopyMatcher
                 // Where the instruction sits inside the function: jumps within the function are kept as they
                 // are, and mean the same only when everything is at the same place.
                 BinaryPrimitives.WriteUInt32LittleEndian(note, (uint)(decoded.IP - address));
-                hash.AppendData(note[..4]);
+                Put(data, note[..4]);
 
                 byte tag = 0;
                 ulong identity = 0;
@@ -130,17 +146,17 @@ public static partial class CopyMatcher
                     }
                 }
 
-                hash.AppendData(code);
+                Put(data, code);
                 if (tag != 0)
                 {
                     note[0] = tag;
                     BinaryPrimitives.WriteUInt64LittleEndian(note[1..], identity);
-                    hash.AppendData(note[..9]);
+                    Put(data, note[..9]);
                 }
                 count++;
             }
         }
-        return new Body { Code = Finish(hash), Callees = callees.ToArray(), Instructions = count };
+        return new Body { Callees = callees.ToArray(), Instructions = count };
     }
 
     public static Result Find(ProgramAnalysis program)
@@ -152,15 +168,6 @@ public static partial class CopyMatcher
         ulong imageSpan = 0;
         foreach (ImageSection section in image.Sections) imageSpan = Math.Max(imageSpan, section.Va + section.Size - image.ImageBase);
 
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var bodies = new Dictionary<ulong, Body?>();
-        Body? BodyOf(ulong address)
-        {
-            if (!bodies.TryGetValue(address, out Body? body))
-                bodies[address] = body = image.Arch == CpuArch.Arm64 ? DescribeArm64(program, hash, address) : Describe(program, hash, address, imageSpan);
-            return body;
-        }
-
         var listed = new List<ulong>();
         var unlisted = new List<ulong>();
         foreach (ulong start in context.FunctionStarts)
@@ -171,6 +178,62 @@ public static partial class CopyMatcher
         }
         result.Examined = unlisted.Count;
 
+        // The functions are described one after the other, through one hash - and one given up on part way
+        // leaves what it had put in there, which the next description (or comparison key) takes in too. That
+        // order is kept: below, a function's description is the one made here from a fresh hash only while the
+        // hash holds nothing; otherwise, and for every function given up on, it is made as it always was. The
+        // fresh ones - nearly all of them - are made first, on every processor.
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        bool dirty = false; // whether the hash holds bytes since it was last reset
+        Body? DescribeAt(ulong address, ArrayBufferWriter<byte> into) =>
+            image.Arch == CpuArch.Arm64 ? DescribeArm64(program, into, address) : Describe(program, into, address, imageSpan);
+        ulong[] order = [.. listed, .. unlisted];
+        var described = new Body?[order.Length];
+        Parallel.For(0, order.Length, new ParallelOptions { MaxDegreeOfParallelism = Recover.RecoveryThreads.Default }, () => new ArrayBufferWriter<byte>(),
+            (i, _, into) =>
+            {
+                into.Clear();
+                try
+                {
+                    if (DescribeAt(order[i], into) is { } body)
+                    {
+                        body.Code = Digest(into.WrittenSpan);
+                        described[i] = body;
+                    }
+                }
+                catch (Exception)
+                {
+                    // (Made below as it always was, where it fails the same way.)
+                }
+                return into;
+            },
+            _ => { });
+        var ready = new Dictionary<ulong, Body>(order.Length);
+        for (int i = 0; i < order.Length; i++)
+            if (described[i] is { } body)
+                ready[order[i]] = body;
+
+        var data = new ArrayBufferWriter<byte>();
+        var bodies = new Dictionary<ulong, Body?>();
+        Body? BodyOf(ulong address)
+        {
+            if (bodies.TryGetValue(address, out Body? body)) return body;
+            if (!dirty && ready.TryGetValue(address, out Body? made)) body = made;
+            else
+            {
+                data.Clear();
+                body = DescribeAt(address, data);
+                hash.AppendData(data.WrittenSpan);
+                if (body != null)
+                {
+                    body.Code = Finish(hash);
+                    dirty = false;
+                }
+                else if (data.WrittenCount != 0) dirty = true;
+            }
+            return bodies[address] = body;
+        }
+
         // The identity of a function: its class representative. Starts as the function itself (through
         // jump-only stubs); functions found equal to a listed method take that method's identity.
         var identityOf = new Dictionary<ulong, ulong>();
@@ -180,17 +243,24 @@ public static partial class CopyMatcher
             return identityOf.GetValueOrDefault(address, address);
         }
 
-        Span<byte> word = stackalloc byte[16];
-        UInt128 KeyOf(Body body, Span<byte> scratch)
+        var keyData = new ArrayBufferWriter<byte>();
+        UInt128 KeyOf(Body body)
         {
+            keyData.Clear();
+            Span<byte> scratch = keyData.GetSpan(16);
             BinaryPrimitives.WriteUInt64LittleEndian(scratch, (ulong)body.Code);
             BinaryPrimitives.WriteUInt64LittleEndian(scratch[8..], (ulong)(body.Code >> 64));
-            hash.AppendData(scratch);
+            keyData.Advance(16);
             foreach (ulong callee in body.Callees)
             {
-                BinaryPrimitives.WriteUInt64LittleEndian(scratch, Identity(callee));
-                hash.AppendData(scratch[..8]);
+                BinaryPrimitives.WriteUInt64LittleEndian(keyData.GetSpan(8), Identity(callee));
+                keyData.Advance(8);
             }
+            // (The bytes in one go: the same hash as handed piece by piece. Through the hash itself where it still
+            // holds what a function given up on left there.)
+            if (!dirty) return Digest(keyData.WrittenSpan);
+            hash.AppendData(keyData.WrittenSpan);
+            dirty = false;
             return Finish(hash);
         }
 
@@ -202,7 +272,7 @@ public static partial class CopyMatcher
             foreach (ulong address in listed)
             {
                 if (BodyOf(address) is not { } body) continue;
-                UInt128 key = KeyOf(body, word);
+                UInt128 key = KeyOf(body);
                 if (!classes.TryGetValue(key, out List<ulong>? members)) classes[key] = members = [];
                 members.Add(address);
             }
@@ -216,7 +286,7 @@ public static partial class CopyMatcher
             foreach (ulong address in unlisted)
             {
                 if (BodyOf(address) is not { } body) continue;
-                if (!classes.TryGetValue(KeyOf(body, word), out List<ulong>? members)) continue;
+                if (!classes.TryGetValue(KeyOf(body), out List<ulong>? members)) continue;
                 copies[address] = members.ToArray();
                 next[address] = members[0];
             }

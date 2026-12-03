@@ -424,7 +424,11 @@ public sealed partial class HirBuilder
 
     /// <summary>What a bool can hold: a bool, or the number 0 or 1.</summary>
     private static bool IsTruthValue(HExpr e) =>
-        IsBoolType(e.Type) || e is HConst { Value: false or true or 0 or 1 or 0L or 1L or (byte)0 or (byte)1 };
+        IsBoolType(e.Type) || e is HConst { Value: false or true or 0 or 1 or 0L or 1L or (byte)0 or (byte)1 } ||
+        // (A number kept to its lowest bit: 0 or 1.)
+        (!NoMaskedTruths && e is HBinary { Op: HBinaryOp.And } masked && (masked.Right is HConst { Value: 1 or 1L } || masked.Left is HConst { Value: 1 or 1L }));
+
+    private static readonly bool NoMaskedTruths = Environment.GetEnvironmentVariable("REWIND_NO_MASKED_TRUTHS") != null;
 
     private static readonly bool NoScalarConflicts = Environment.GetEnvironmentVariable("REWIND_NO_SCALAR_CONFLICTS") != null;
     private static readonly bool NoAddressTargetTypes = Environment.GetEnvironmentVariable("REWIND_NO_ADDRESS_TARGET_TYPES") != null;

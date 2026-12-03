@@ -1956,8 +1956,8 @@ public sealed partial class HirBuilder
                         bool callResult = node.Op == Op.Proj && node.In[0].Op == Op.Call;
                         // A struct wrapping the object (see IsReferenceWrapper): the receiver is the object.
                         if (thisExpr.Type is { } wrapper && IsReferenceWrapper(wrapper)) thisExpr = Coerce(thisExpr, p.Type);
-                        if (!NoUnkeptObjects && IsReference(p.Type) && thisExpr.Type is { } given &&
-                            ((callResult && given is PrimitiveSig { IsValueType: true }) || CannotTake(given, p.Type)))
+                        if (!NoUnkeptObjects && IsReference(p.Type) &&
+                            ((thisExpr.Type is { } given && ((callResult && given is PrimitiveSig { IsValueType: true }) || CannotTake(given, p.Type))) || MergedNumbers(node)))
                         {
                             // (The call that gave the number is made all the same, where it was: written out in
                             // place of the object, it would otherwise not be made at all.)
@@ -2476,6 +2476,24 @@ public sealed partial class HirBuilder
                    IntAt(n, 0) is { } again && ReferenceEquals(again, obj);
         }
         return false;
+    }
+
+    private static readonly bool NoMergedNumberObjects = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_NUMBER_OBJECTS") != null;
+
+    /// <summary>
+    /// A merge whose every way brings a number or a truth value (what calls gave before, left in the register): no
+    /// object, whatever type the merge was given for being used as one. Only ways already translated are looked at.
+    /// </summary>
+    private bool MergedNumbers(Node node)
+    {
+        if (NoMergedNumberObjects || node.Op != Op.Phi || node.In.Length == 0) return false;
+        foreach (Node input in node.In)
+        {
+            if (ReferenceEquals(input, node)) continue;
+            if (input.IsConst) continue;
+            if (!_sem.TryGetValue(input, out Sem? s) || s is not SVal { Type: PrimitiveSig { IsValueType: true } }) return false;
+        }
+        return node.In.Any(i => !i.IsConst);
     }
 
     private static readonly bool NoUnusedUnboxes = Environment.GetEnvironmentVariable("REWIND_NO_UNUSED_UNBOXES") != null;

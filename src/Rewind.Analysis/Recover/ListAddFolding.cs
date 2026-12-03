@@ -81,6 +81,16 @@ internal static class ListAddFolding
 
     private static HExpr Strip(HExpr e) => e is HConv { Operand: var inner } ? Strip(inner) : e;
 
+    /// <summary>
+    /// Where a block that does nothing but jump on leads (the two ways of an Add may meet a step apart: one leaving
+    /// a try statement through a block of its own, say).
+    /// </summary>
+    private static HBlock? PastJumps(HBlock? block)
+    {
+        for (int hop = 0; hop < 4 && block is { Statements: [HJump { Target: var on }] }; hop++) block = on;
+        return block;
+    }
+
     private static bool TryFold(HMethod method, HBlock head, Dictionary<HBlock, int> predecessors)
     {
         if (head.Statements.Count < 2 || head.Statements[^1] is not HBranch branch) return false;
@@ -104,7 +114,7 @@ internal static class ListAddFolding
         else return false;
         if (ReferenceEquals(fits, resize) || predecessors.GetValueOrDefault(fits) != 1 || predecessors.GetValueOrDefault(resize) != 1) return false;
         if (fits.Scope != head.Scope || resize.Scope != head.Scope) return false;
-        if (list is not (HLocal or HArg)) return false;
+        if (!StableList(list)) return false;
 
         // The head: the read of the items, the count of changes made one more, and the size read (all of the list).
         int itemsAt = -1, versionAt = -1, countAt = -1;
@@ -128,7 +138,7 @@ internal static class ListAddFolding
             if (i == itemsAt || i == versionAt || i == countAt) continue;
             HStmt s = head.Statements[i];
             if (s is not HAssign { Target: HLocal { Variable: var local } } assign || ConstructorFolding.Mentions(s, items!) || MentionsExpr(assign.Value, list!) ||
-                !QuietOrGetter(assign.Value) || (list is HLocal { Variable: var held } && ReferenceEquals(held, local)))
+                !QuietOrGetter(assign.Value) || HoldsList(list!, local) || (list is HField && !Quiet(assign.Value)))
                 return false;
         }
         // The item and the count are read the same before and after: nothing between changes them (they are
@@ -190,7 +200,7 @@ internal static class ListAddFolding
     {
         if (list == null || item == null || next == null) return false;
         int n = block.Statements.Count;
-        if (n < 2 || block.Statements[n - 1] is not HJump { Target: var to } || !ReferenceEquals(to, next)) return false;
+        if (n < 2 || block.Statements[n - 1] is not HJump { Target: var to } || !ReferenceEquals(PastJumps(to), PastJumps(next))) return false;
         if (block.Statements[n - 2] is not HEval { Expression: HCall { Method: { Name: "AddWithResize" } m, This: { } on, Arguments: [var given] } } ||
             !IsList(m.DeclaringType) || !HirCleanup.Same(on, list) || !Quiet(given))
             return false;
@@ -223,10 +233,10 @@ internal static class ListAddFolding
             int n = resize.Statements.Count;
             if (n < 2 || resize.Statements[n - 1] is not HJump { Target: var next } ||
                 resize.Statements[n - 2] is not HEval { Expression: HCall { Method: { Name: "AddWithResize" } grow, This: { } list, Arguments: [var item] } } ||
-                !IsList(grow.DeclaringType) || list is not (HLocal or HArg))
+                !IsList(grow.DeclaringType) || !StableList(list))
                 continue;
             // The way with room: the size, stores into the element, values for them; then the same place.
-            if (fits.Statements.Count < 3 || fits.Statements[^1] is not HJump { Target: var after } || !ReferenceEquals(after, next)) continue;
+            if (fits.Statements.Count < 3 || fits.Statements[^1] is not HJump { Target: var after } || !ReferenceEquals(PastJumps(after), PastJumps(next))) continue;
             HExpr? count = null;
             HVar? items = null;
             bool sized = false, ok = true;
@@ -247,7 +257,11 @@ internal static class ListAddFolding
                     if (count != null && !HirCleanup.Same(Strip(element.Index), count)) { ok = false; break; }
                     continue;
                 }
-                if (st is HAssign { Target: HLocal { Variable: var temp } }) { temporaries.Add(temp); continue; }
+                if (st is HAssign { Target: HLocal { Variable: var temp }, Value: var computed } && !HoldsList(list, temp) && (list is not HField || Quiet(computed)))
+                {
+                    temporaries.Add(temp);
+                    continue;
+                }
                 ok = false;
                 break;
             }
@@ -281,7 +295,7 @@ internal static class ListAddFolding
                 if (i == itemsAt || i == versionAt || i == countAt) continue;
                 HStmt st = head.Statements[i];
                 if (st is not HAssign { Target: HLocal { Variable: var local } } assign || ConstructorFolding.Mentions(st, items) || MentionsExpr(assign.Value, list) ||
-                    !QuietOrGetter(assign.Value) || (list is HLocal { Variable: var held } && ReferenceEquals(held, local)))
+                    !QuietOrGetter(assign.Value) || HoldsList(list, local) || (list is HField && !Quiet(assign.Value)))
                     between = false;
             }
             if (!between) continue;
@@ -348,6 +362,21 @@ internal static class ListAddFolding
 
     /// <summary>A value that is the same wherever it is read in the block: a local, an argument, a constant.</summary>
     private static bool Settled(HExpr e) => e is HLocal or HArg or HConst;
+
+    /// <summary>
+    /// A list the code names the same way at every part of the Add: a local or argument, or a field of one (or a
+    /// static field) - which the parts between must then neither write nor call anything that could (see
+    /// HoldsList, and the quiet values asked of them).
+    /// </summary>
+    private static bool StableList(HExpr? list) =>
+        list is HLocal or HArg || (!NoFieldLists && list is HField { Object: null or HLocal or HArg });
+
+    private static readonly bool NoFieldLists = Environment.GetEnvironmentVariable("REWIND_NO_LIST_ADD_FIELDS") != null;
+
+    /// <summary>Whether giving the variable a value changes which list the expression names.</summary>
+    private static bool HoldsList(HExpr list, HVar variable) =>
+        list is HLocal { Variable: var held } && ReferenceEquals(held, variable) ||
+        list is HField { Object: HLocal { Variable: var owner } } && ReferenceEquals(owner, variable);
 
     /// <summary>
     /// Quiet (see Quiet), or reading properties: a getter called between the parts of the Add sees nothing of

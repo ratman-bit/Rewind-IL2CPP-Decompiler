@@ -422,6 +422,8 @@ public sealed class MethodPipeline
         MathCalls.Run(fn, _program.Helpers);
         TrimReturns(fn, abi);
         NormalizeResult normalization = _normalizer.Run(fn);
+        // (Bits of a register no use looks at: the old contents above a flag set in its low byte, say.)
+        if (DemandedBits.Run(fn)) DeadCode.Run(fn);
         CheckShape(fn, "normalizing");
         if (!NoConstantDivisions && ConstantDivisions.Run(fn)) DeadCode.Run(fn);
         if (!NoArgTrim && TrimCallArguments(fn))
@@ -463,6 +465,7 @@ public sealed class MethodPipeline
         }
         _normalizer.Cleanup(fn);
         CheckShape(fn, "stack promotion");
+        if (DemandedBits.Run(fn)) DeadCode.Run(fn);
         if (LoopValues.Run(fn, ArgumentBits)) _normalizer.Cleanup(fn);
         CheckShape(fn, "loop values");
         if (!NoClassSplit && ClassMerges.Run(fn, IsClassOrMethodSlot,
@@ -1452,6 +1455,41 @@ public sealed class MethodPipeline
     /// <summary>For TrimCallArguments: the positions the candidates of a call target take (Unknown: one of them is not known).</summary>
     private readonly Dictionary<ulong, (HashSet<int> Integer, HashSet<int> Floating, HashSet<ArgSlot> Exact, bool Unknown)> _takenAt = [];
 
+    private static readonly bool NoUnreadStackArguments = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_STACK_ARGUMENTS") != null;
+
+    private readonly Dictionary<ulong, HashSet<int>?> _methodRecordSlots = [];
+
+    /// <summary>
+    /// The stack slots (call slot indices) a call target's candidates are handed something in that matters even
+    /// where the code does not read it: a generic candidate's method record (it says which instantiation is
+    /// called), a reference or pointer parameter (C# has no default for a variable passed by reference). Null when
+    /// a candidate's signature is not known.
+    /// </summary>
+    private HashSet<int>? MethodRecordSlots(ulong address, CallTarget target, RegisterModel regs)
+    {
+        if (_methodRecordSlots.TryGetValue(address, out HashSet<int>? known)) return known;
+        var slots = new HashSet<int>();
+        bool unknown = false;
+        void Consider(MethodAbi abi, bool generic)
+        {
+            // (An unknown signature matters for a generic candidate; for another, a reference parameter missing
+            // at a call is reported there, not given a value - see HirBuilder.Missing.)
+            if (!abi.Known)
+            {
+                unknown |= generic;
+                return;
+            }
+            foreach (AbiParam p in abi.Params)
+                if (regs.IsStackPosition(p.Position) &&
+                    ((generic && p.Role == ParamRole.MethodInfo) || (p.Role == ParamRole.Argument && p.Type is ByRefSig or PointerSig)))
+                    slots.Add(regs.StackSlotOf(p.Position));
+        }
+        foreach (MethodDef m in target.Methods)
+            Consider(_program.Abi.For(m, [], []), m.GenericParameters.Length != 0 || m.DeclaringType.GenericParameters.Length != 0);
+        foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst), true);
+        return _methodRecordSlots[address] = unknown ? null : slots;
+    }
+
     private bool TrimCallArguments(Function fn)
     {
         bool changed = false;
@@ -1484,7 +1522,26 @@ public sealed class MethodPipeline
                     foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst));
                     _takenAt[info.Target] = positions = (ints, floats, slotsTaken, unknown);
                 }
-                if (positions.Unknown) continue;
+                // Stack arguments the code of a body shared by several methods (of different signatures) never looks
+                // at: none of them matter, whatever its candidates take, and reading them on speculation makes the
+                // stack slots they would come from look read. The call reads them all the same (see HirBuilder.Missing,
+                // which gives the parameters they stood for their default value). Kept: the slot a generic candidate is
+                // handed its method record in, which says which instantiation is called - read by the recovery whether
+                // or not the code reads it. (A call to one method keeps what its signature takes: what the caller
+                // passes is shown as passed, read or not.)
+                bool noStackArguments = !NoUnreadStackArguments && target.Methods.Count + target.Insts.Count > 1 && info.Slots.Any(s => s.Kind == ArgSlotKind.Stack) &&
+                                        MethodRecordSlots(info.Target, target, fn.Regs) is not null && _program.ReadsStackArguments(info.Target) == false;
+                HashSet<int> records = noStackArguments ? MethodRecordSlots(info.Target, target, fn.Regs)! : [];
+                if (positions.Unknown)
+                {
+                    if (!noStackArguments) continue;
+                    var kept = Enumerable.Range(0, call.In.Length).Where(i => info.Slots[i].Kind != ArgSlotKind.Stack || records.Contains(info.Slots[i].Index)).ToList();
+                    if (kept.Count == call.In.Length) continue;
+                    call.In = kept.Select(i => call.In[i]).ToArray();
+                    info.Slots = kept.Select(i => info.Slots[i]).ToList();
+                    changed = true;
+                    continue;
+                }
                 (HashSet<int> integer, HashSet<int> floating, HashSet<ArgSlot> exact) = (positions.Integer, positions.Floating, positions.Exact);
 
                 var inputs = new List<Node>(call.In.Length);
@@ -1499,7 +1556,7 @@ public sealed class MethodPipeline
                         ArgSlotKind.FloatReg => floating.Contains(slot.Index / 4),
                         _ => true,
                     };
-                    if (!taken) continue;
+                    if (!taken || (noStackArguments && slot.Kind == ArgSlotKind.Stack && !records.Contains(slot.Index))) continue;
                     inputs.Add(call.In[i]);
                     slots.Add(slot);
                 }

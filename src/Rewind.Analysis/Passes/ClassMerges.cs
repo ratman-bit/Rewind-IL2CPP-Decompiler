@@ -135,7 +135,7 @@ public static class ClassMerges
 
     private static object? CopyAux(object? aux) => aux switch
     {
-        CallInfo c => new CallInfo { Target = c.Target, Indirect = c.Indirect, Intrinsic = c.Intrinsic, NoReturn = c.NoReturn, Slots = [.. c.Slots] },
+        CallInfo c => new CallInfo { Target = c.Target, Indirect = c.Indirect, Intrinsic = c.Intrinsic, NoReturn = c.NoReturn, Slots = [.. c.Slots], StoredStackSlots = c.StoredStackSlots },
         List<Block> targets => new List<Block>(targets),
         _ => aux,
     };

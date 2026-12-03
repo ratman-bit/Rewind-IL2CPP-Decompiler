@@ -318,6 +318,63 @@ public sealed class ProgramAnalysis
         }
     });
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, bool?> _readsStackArguments = new();
+
+    /// <summary>
+    /// Whether the function at an address looks at any argument passed on the stack: reads memory at or above the
+    /// first stack argument slot, takes an address there, or jumps on to another function (which may). Null when
+    /// it cannot be lifted. A function shared by many methods of different signatures (folded identical code) is
+    /// called with whatever stack arguments its callers' signatures say; when its code reads none, none matter.
+    /// </summary>
+    public bool? ReadsStackArguments(ulong address) => _readsStackArguments.GetOrAdd(address, key =>
+    {
+        try
+        {
+            Function fn = NewLifter().Lift(key);
+            if (fn.Blocks.Count == 0 || fn.Problems.Count != 0) return null;
+            Passes.DeadCode.Run(fn);
+            if (!fn.Params.TryGetValue(fn.Regs.StackPointer, out Node? sp0)) return false;
+            // (Offsets from the entry stack pointer of the values made from it by adding constants.)
+            var offset = new Dictionary<Node, long> { [sp0] = 0 };
+            long? Offset(Node n)
+            {
+                if (offset.TryGetValue(n, out long known)) return known;
+                if (n.Op is Op.Add or Op.Sub && n.In.Length == 2 && n.In[1].IsConst && Offset(n.In[0]) is long inner)
+                    return offset[n] = inner + (n.Op == Op.Add ? Ir.IrBuilder.SImm(n.In[1]) : -Ir.IrBuilder.SImm(n.In[1]));
+                return null;
+            }
+            foreach (Block b in fn.Blocks)
+                foreach (Node n in b.Phis.Concat(b.Nodes))
+                {
+                    if (n.Dead) continue;
+                    if (n.Op is Op.TailCall) return true;
+                    if (Offset(n) is long at)
+                    {
+                        if (at >= fn.Regs.StackArgBase) return true;
+                        continue;
+                    }
+                    // A stack address used other than as the address of a load or store (handed on, kept, merged):
+                    // what it reaches is not known.
+                    // (The address of a load or store may be the entry stack pointer itself: the first stack argument
+                    // where they start right there.)
+                    for (int i = 0; i < n.In.Length; i++)
+                        if (Offset(n.In[i]) is long input)
+                        {
+                            if (i == 0 && n.Op is Op.Load or Op.Store)
+                            {
+                                if (input >= fn.Regs.StackArgBase) return true;
+                            }
+                            else if (!(n.Op is Op.Add or Op.Sub && i == 0 && n.In[1].IsConst)) return true;
+                        }
+                }
+            return false;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    });
+
     public CallTarget? CopyByRecovery(ulong address)
     {
         if (_recoveredCopies.TryGetValue(address, out CallTarget? known)) return known;

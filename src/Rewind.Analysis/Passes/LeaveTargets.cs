@@ -872,7 +872,7 @@ public static class LeaveTargets
                     x.In = n.In.Select(Of).ToArray();
                     x.Aux = n.Aux switch
                     {
-                        CallInfo info => new CallInfo { Target = info.Target, Indirect = info.Indirect, Intrinsic = info.Intrinsic, NoReturn = info.NoReturn, Slots = [.. info.Slots] },
+                        CallInfo info => new CallInfo { Target = info.Target, Indirect = info.Indirect, Intrinsic = info.Intrinsic, NoReturn = info.NoReturn, Slots = [.. info.Slots], StoredStackSlots = info.StoredStackSlots },
                         List<Block> targets => targets.Select(t => blocks.GetValueOrDefault(t, t)).ToList(),
                         _ => n.Aux,
                     };
@@ -974,7 +974,7 @@ public static class LeaveTargets
             if (n.Block != null) c.Block = blocks.GetValueOrDefault(n.Block);
             c.Aux = n.Aux switch
             {
-                CallInfo info => new CallInfo { Target = info.Target, Indirect = info.Indirect, Intrinsic = info.Intrinsic, NoReturn = info.NoReturn, Slots = [.. info.Slots] },
+                CallInfo info => new CallInfo { Target = info.Target, Indirect = info.Indirect, Intrinsic = info.Intrinsic, NoReturn = info.NoReturn, Slots = [.. info.Slots], StoredStackSlots = info.StoredStackSlots },
                 List<Block> targets => targets.Select(t => blocks.GetValueOrDefault(t, t)).ToList(),
                 _ => n.Aux,
             };

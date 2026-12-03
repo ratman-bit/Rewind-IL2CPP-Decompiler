@@ -34,7 +34,7 @@ public sealed partial class HirBuilder
         if (_fn.Regs.IsStackPosition(position))
         {
             Node? slot = Input(call, ArgSlotKind.Stack, _fn.Regs.StackSlotOf(position));
-            if (slot == null) return Missing(type);
+            if (slot == null) return Missing(type, call, position);
             // A float occupies the low half of its stack slot. What fills the rest - what the slot held before,
             // or the widening of a value read as 32 bits - is not part of it and is not looked at.
             if (!isDouble && !NoUnreadHalves)
@@ -82,8 +82,14 @@ public sealed partial class HirBuilder
         return Coerce(e, type);
     }
 
-    private HExpr Missing(TypeSig type)
+    private HExpr Missing(TypeSig type, Node? call = null, int position = -1)
     {
+        // A stack-passed argument of a function whose code never reads one (see ProgramAnalysis.ReadsStackArguments,
+        // MethodPipeline.TrimCallArguments): what is passed there makes no difference, and the default value is as
+        // good as any.
+        if (call is { Aux: CallInfo { Indirect: false, Intrinsic: null, Target: var target } } && position >= 0 && _fn.Regs.IsStackPosition(position) &&
+            type is not (ByRefSig or PointerSig) && _p.ReadsStackArguments(target) == false)
+            return new HTypeExpr(HTypeOp.Default, type, null) { Type = type };
         Problem("call argument was not captured");
         return Site(new HOpaque("missing_argument") { Type = type }, "call argument was not captured");
     }
@@ -1158,7 +1164,15 @@ public sealed partial class HirBuilder
             }
             if (p.Pass == PassKind.Float || p.Type == null) continue;
             Node? node = IntAt(call, p.Position);
-            if (node == null) continue;
+            if (node == null)
+            {
+                // A stack argument dropped as unread (see MethodPipeline.TrimCallArguments) that the caller never
+                // wrote either: this method takes more than the call passes.
+                if (p.Role == ParamRole.Argument && _fn.Regs.IsStackPosition(p.Position) && call.Aux is CallInfo { StoredStackSlots: >= 0 } counted &&
+                    _fn.Regs.StackSlotOf(p.Position) >= counted.StoredStackSlots)
+                    score -= 15;
+                continue;
+            }
             Sem s = Eval(node);
             // An argument the caller never set: this method takes more than the call passes.
             if (p.Role == ParamRole.Argument && (node.Op == Op.Undef || (node.Op == Op.Param && s is SJunk))) score -= 15;
@@ -1880,7 +1894,7 @@ public sealed partial class HirBuilder
                     else
                     {
                         Node? node = IntAt(call, position);
-                        if (node == null) arg = Missing(type);
+                        if (node == null) arg = Missing(type, call, position);
                         else if (p.Pass == PassKind.Indirect)
                         {
                             arg = LocationOf(node, type) ?? Value(node);
@@ -2521,7 +2535,7 @@ public sealed partial class HirBuilder
                     if (p.Pass == PassKind.Float) args[p.ArgumentIndex] = FloatAt(call, p.Position, p.IsDouble);
                     else if (p.Pass is PassKind.IntegerPair or PassKind.FloatAggregate)
                         args[p.ArgumentIndex] = StructFromRegisters(ArgumentRegisters(call, p, p.Position, out Carried how), type, how, call.Addr);
-                    else if (IntAt(call, p.Position) is not { } node) args[p.ArgumentIndex] = Missing(type);
+                    else if (IntAt(call, p.Position) is not { } node) args[p.ArgumentIndex] = Missing(type, call, p.Position);
                     else if (p.Pass == PassKind.Indirect) args[p.ArgumentIndex] = LocationOf(node, type) ?? Value(node);
                     else if (type is ByRefSig byRef && LocationOf(node, byRef.ElementType) is { } location)
                         args[p.ArgumentIndex] = new HAddressOf(location) { Type = type };

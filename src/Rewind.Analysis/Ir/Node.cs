@@ -120,6 +120,12 @@ public sealed class CallInfo
     public bool NoReturn;
     /// <summary>Names the inputs: which register or outgoing stack slot each captured value came from.</summary>
     public List<ArgSlot> Slots = [];
+    /// <summary>
+    /// How many stack argument slots, from the first on, the code before the call writes (-1: not counted). Kept
+    /// when unread stack arguments are dropped from the call: what the caller wrote still tells methods sharing
+    /// the called code apart (see HirBuilder.ScoreCore).
+    /// </summary>
+    public int StoredStackSlots = -1;
 }
 
 /// <summary>Where a captured call argument lived: an integer register, a float register lane, or a stack slot.</summary>

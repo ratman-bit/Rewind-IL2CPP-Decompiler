@@ -1335,7 +1335,11 @@ public sealed class X64Lifter : IMachineLifter
         // A call pushes the return address on top of them; a jump to another function leaves the caller's
         // return address where it is, so there they sit one slot further up already.
         int first = tail && !NoTailStackFix ? 0x28 : 0x20;
-        if (shape == null && !NoStoredStackArguments) stackSlots = Math.Max(stackSlots, StoredStackSlots(sp, first));
+        if (shape == null && !NoStoredStackArguments)
+        {
+            info.StoredStackSlots = StoredStackSlots(sp, first);
+            stackSlots = Math.Max(stackSlots, info.StoredStackSlots);
+        }
         for (int i = 0; i < stackSlots; i++)
         {
             inputs.Add(_b.Load(_b.Add(sp, _b.Const(VT.I64, first + 8 * i)), VT.I64));

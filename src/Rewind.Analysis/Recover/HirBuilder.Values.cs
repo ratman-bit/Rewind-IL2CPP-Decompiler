@@ -356,6 +356,17 @@ public sealed partial class HirBuilder
         if (n.Op is Op.Xor or Op.And && SignOperation(n) is { } signed) return new SVal(signed);
         if (n.Op == Op.Mul && ObjectHash(n) is { } hash) return new SVal(hash);
 
+        // Values that travel together (or a small struct's fields), a mask kept of them that keeps or clears each
+        // field whole: the fields it keeps.
+        if (!NoMaskedParts && n.Op == Op.And && n.In[1].IsConst && !n.In[0].IsConst && n.Type is VT.I32 or VT.I64)
+        {
+            Sem masked = Eval(n.In[0]);
+            List<Part>? fields = PartsOf(masked) ??
+                (masked is SVal { Expr: var whole } && IsStructType(whole.Type) && _p.Layouts.SizeOf(whole.Type!).Size <= n.Type.Bytes() ? TiledFields(whole) : null);
+            if (fields != null && MaskedParts(fields, n.In[1].UImm, n.Type.Bytes()) is { } kept)
+                return kept.Count == 0 ? new SVal(new HConst(n.Type == VT.I64 ? 0L : 0, n.Type == VT.I64 ? _long : _int)) : new SParts(kept, n.Type.Bytes());
+        }
+
         // Values that travel together, moved down by whole bytes: the ones that lay above are what is left.
         if (n.Op == Op.ShrU && n.Type == VT.I64 && n.In[1].IsConst && n.In[1].UImm is > 0 and < 64 && n.In[1].UImm % 8 == 0 && !n.In[0].IsConst &&
             PartsOf(Eval(n.In[0])) is { } together && MovedDown(together, (int)n.In[1].UImm / 8) is { } above)
@@ -507,6 +518,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoWholeStructTruncation = Environment.GetEnvironmentVariable("REWIND_NO_WHOLE_STRUCT_TRUNCATION") != null;
+    private static readonly bool NoMaskedParts = Environment.GetEnvironmentVariable("REWIND_NO_MASKED_PARTS") != null;
     private static readonly bool NoTiledStructNumbers = Environment.GetEnvironmentVariable("REWIND_NO_TILED_STRUCT_NUMBERS") != null;
     private static readonly bool NoStructNumbers = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_NUMBERS") != null;
 
@@ -514,14 +526,49 @@ public sealed partial class HirBuilder
     /// A struct (not one number: see ScalarOf) whose bytes are computed with as a number. Which of its fields
     /// those bits are was not found; IL has no such conversion, so it is marked.
     /// </summary>
+    /// <summary>
+    /// The fields of a small struct value whose fields are all numbers and fill it with no gap, as values side by
+    /// side; null otherwise. A value that does something (a call returning the struct) is kept in a variable first,
+    /// where it is computed: each field is read from that, the call made once.
+    /// </summary>
+    private List<Part>? TiledFields(HExpr e)
+    {
+        if (NoTiledStructNumbers || !IsStructType(e.Type) || _p.Layouts.SizeOf(e.Type!) is not { Known: true, Size: > 0 and <= 8 } whole) return null;
+        if (StructLeaves(e, e.Type!, 0, whole.Size) is not { Count: > 0 } tiles || tiles.Sum(l => l.Size) != whole.Size ||
+            !tiles.All(l => l.Value.Type is PrimitiveSig { IsValueType: true } || l.Value.Type?.Definition is { IsEnum: true }))
+            return null;
+        if (IsPure(e)) return tiles;
+        if (e is not (HCall or HNewObject)) return null;
+        HVar held = Temp(e.Type!, VT.I64);
+        Emit(new HAssign(new HLocal(held) { Type = held.Type }, e), _node?.Addr ?? 0);
+        return StructLeaves(new HLocal(held) { Type = held.Type }, held.Type, 0, whole.Size);
+    }
+
+    /// <summary>
+    /// Fields travelling together, a constant mask kept of them: the fields it keeps whole, without those it clears
+    /// (which must do nothing); null where it cuts through one.
+    /// </summary>
+    private static List<Part>? MaskedParts(List<Part> parts, ulong mask, int bytes)
+    {
+        var kept = new List<Part>();
+        foreach (Part p in parts)
+        {
+            if (p.Offset >= bytes) continue;
+            if (p.Offset + p.Size > bytes) return null;
+            ulong field = (p.Size >= 8 ? ulong.MaxValue : (1UL << (p.Size * 8)) - 1) << (p.Offset * 8);
+            if ((mask & field) == field) kept.Add(p);
+            else if ((mask & field) == 0) { if (!IsPure(p.Value)) return null; }
+            else return null;
+        }
+        return kept;
+    }
+
     private HExpr StructAsNumber(HExpr e, TypeSig type)
     {
         if (NoStructNumbers) return e;
         // A struct of numbers that fill it with no gap (a Vector2Int: two ints) is, as a number, its fields side by side:
         // the same bits, each field's in its place ("bounds checks of x and y made as one test of the eight bytes").
-        if (!NoTiledStructNumbers && IsPure(e) && _p.Layouts.SizeOf(e.Type!) is { Known: true, Size: > 0 and <= 8 } whole &&
-            whole.Size * 8 <= BitsOf(type) && StructLeaves(e, e.Type!, 0, whole.Size) is { Count: > 0 } leaves &&
-            leaves.Sum(l => l.Size) == whole.Size && leaves.All(l => l.Value.Type is PrimitiveSig { IsValueType: true } || l.Value.Type?.Definition is { IsEnum: true }))
+        if (_p.Layouts.SizeOf(e.Type!) is { Known: true, Size: > 0 and <= 8 } whole && whole.Size * 8 <= BitsOf(type) && TiledFields(e) is { } leaves)
         {
             HExpr bits = CombineParts(leaves, whole.Size);
             return BitsOf(type) == 64 ? bits : new HConv(HConvKind.I4, bits) { Type = type };

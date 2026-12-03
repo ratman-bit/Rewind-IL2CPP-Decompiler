@@ -83,6 +83,7 @@ public sealed partial class A64Lifter : IMachineLifter
     {
         _gates.Clear();
         _landings.Clear();
+        _padStates.Clear();
         _decided.Clear();
         _throwTimeStores.Clear();
         _throwTimeLoads.Clear();
@@ -889,6 +890,7 @@ public sealed partial class A64Lifter : IMachineLifter
             bool last = k == count - 1;
             try
             {
+                StorePadState(ins.Address);
                 if (last && LiftTerminator(ins, raw, block)) return;
                 LiftInstruction(ins);
                 StoreThrowTimeCopies(ins.Address);

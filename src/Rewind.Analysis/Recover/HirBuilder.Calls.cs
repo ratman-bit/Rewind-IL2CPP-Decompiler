@@ -648,6 +648,16 @@ public sealed partial class HirBuilder
         return Site(new HOpaque("struct_from_value", e) { Type = structType }, problem);
     }
 
+    private static readonly bool NoBufferTailReturns = Environment.GetEnvironmentVariable("REWIND_NO_BUFFER_TAIL_RETURNS") != null;
+
+    /// <summary>
+    /// The return a function ends with where it jumps to code that gives nothing back: nothing - or, for a function that
+    /// returns a struct through a buffer (x8 on ARM64), the buffer, which the code jumped to has filled (a constructor
+    /// called on it last).
+    /// </summary>
+    private HReturn VoidTailReturn() =>
+        new(!NoBufferTailReturns && _abi.Return == ReturnKind.Buffer && _returnBuffer != null ? new HLocal(_returnBuffer) { Type = _returnBuffer.Type } : null);
+
     private void FinishCall(Node call, HExpr expr, ReturnKind kind, TypeSig returnType, bool tail)
     {
         expr.Type ??= returnType;
@@ -656,7 +666,7 @@ public sealed partial class HirBuilder
             if (kind == ReturnKind.Void || _abi.Return == ReturnKind.Void)
             {
                 Emit(new HEval(expr), call.Addr);
-                Emit(new HReturn(null), call.Addr);
+                Emit(VoidTailReturn(), call.Addr);
             }
             else
             {
@@ -2088,7 +2098,7 @@ public sealed partial class HirBuilder
                     }));
                 }
                 Emit(made, call.Addr);
-                if (tail) Emit(new HReturn(null), call.Addr);
+                if (tail) Emit(VoidTailReturn(), call.Addr);
                 return;
             }
         }
@@ -2822,7 +2832,7 @@ public sealed partial class HirBuilder
                 if (helper.Kind == HelperKind.ArrayGetAddressAt)
                 {
                     if (result != null) _sem[result] = new SRef(element, elementType);
-                    if (tail) Emit(new HReturn(null), call.Addr);
+                    if (tail) Emit(VoidTailReturn(), call.Addr);
                     return;
                 }
                 // A value in one register: a reference, a primitive, an enum.
@@ -2840,7 +2850,7 @@ public sealed partial class HirBuilder
                 else if (a2 != null) value = Value(a2);
                 else break;
                 Emit(new HAssign(element, Coerce(value, elementType)), call.Addr);
-                if (tail) Emit(new HReturn(null), call.Addr);
+                if (tail) Emit(VoidTailReturn(), call.Addr);
                 return;
             }
             case HelperKind.UnboxChecked:
@@ -2957,7 +2967,7 @@ public sealed partial class HirBuilder
                 HExpr? value = Peek(a2) is SRef or SAlloca ? SharedLocation(a2, field.Type!) ?? LocationOf(a2, field.Type) : ValueFor(a2, field.Type!);
                 if (value == null || (tail && _abi.Return != ReturnKind.Void)) break;
                 Emit(new HAssign(field, value), call.Addr);
-                if (tail) Emit(new HReturn(null), call.Addr);
+                if (tail) Emit(VoidTailReturn(), call.Addr);
                 return;
             }
             case HelperKind.Memcpy or HelperKind.Memset:
@@ -2979,7 +2989,7 @@ public sealed partial class HirBuilder
                 HExpr? location = LocationOf(a0, null);
                 if (location?.Type == null) break;
                 Emit(new HAssign(location, new HTypeExpr(HTypeOp.Default, location.Type, null) { Type = location.Type }), call.Addr);
-                if (tail) Emit(new HReturn(null), call.Addr);
+                if (tail) Emit(VoidTailReturn(), call.Addr);
                 return;
             }
             case HelperKind.FakeBoxInit:

@@ -339,6 +339,9 @@ public sealed partial class HirBuilder
             else if (checkedOps.Contains((map.Unsigned, n.In[0], n.In[1]))) op = map.U;
         }
 
+        // A small struct in a register with some of its fields replaced ("(bits & ~0xFFFF) | (ushort)size"): a copy
+        // of it with those fields set.
+        if (!NoStructFieldInserts && n.Op == Op.Or && StructFieldInsert(n) is { } updated) return updated;
         // A boolean combination of comparisons stays boolean.
         if (n.Type == VT.I1)
         {
@@ -435,6 +438,68 @@ public sealed partial class HirBuilder
             if (left is HConst { Value: int or long } nothing && Convert.ToInt64(nothing.Value) == 0 && op is HBinaryOp.Or or HBinaryOp.Xor or HBinaryOp.Add && right is not HConst) return new SVal(right);
         }
         return new SVal(new HBinary(op, left, right) { Type = type });
+    }
+
+    private static readonly bool NoStructFieldInserts = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_FIELD_INSERTS") != null;
+
+    /// <summary>
+    /// "(s &amp; mask) | y" where s is a struct of at most eight bytes held as its bits, the bits the mask clears are
+    /// whole fields of it, and y can only have bits among them: a copy of s with those fields set from y.
+    /// </summary>
+    private Sem? StructFieldInsert(Node n)
+    {
+        foreach (int side in new[] { 0, 1 })
+        {
+            Node masked = n.In[side], other = n.In[1 - side];
+            if (masked.Op != Op.And || !masked.In[1].IsConst) continue;
+            if (Peek(masked.In[0]) is not SVal { Type: { } structType, Expr: var whole } || !IsStructType(structType)) continue;
+            TypeLayout layout = _p.Layouts.Of(structType);
+            int bits = n.Type.Bytes() * 8;
+            if (!layout.Known || layout.Size <= 0 || layout.Size * 8 > bits) continue;
+            ulong all = bits >= 64 ? ulong.MaxValue : (1UL << bits) - 1;
+            ulong cleared = ~masked.In[1].UImm & all & (layout.Size >= 8 ? ulong.MaxValue : (1UL << (layout.Size * 8)) - 1);
+            if (cleared == 0 || (PossibleBits(other, 0) & ~cleared) != 0) continue;
+            var set = new List<FieldSlot>();
+            bool fits = true;
+            foreach (FieldSlot slot in layout.Fields)
+            {
+                if (slot.Size <= 0 || IsStructType(slot.Type)) { fits = false; break; }
+                ulong fieldBits = (slot.Size >= 8 ? ulong.MaxValue : (1UL << (slot.Size * 8)) - 1) << (slot.Offset * 8);
+                if ((fieldBits & cleared) == 0) continue;
+                if ((fieldBits & cleared) != fieldBits) { fits = false; break; }
+                set.Add(slot);
+            }
+            // (Every cleared bit is a field's: padding bits would be lost from the copy.)
+            ulong covered = 0;
+            foreach (FieldSlot slot in set) covered |= (slot.Size >= 8 ? ulong.MaxValue : (1UL << (slot.Size * 8)) - 1) << (slot.Offset * 8);
+            if (!fits || set.Count == 0 || covered != cleared) continue;
+            HVar copy = _h.NewLocal(structType, "s");
+            Emit(new HAssign(new HLocal(copy) { Type = structType }, whole), _node?.Addr ?? 0);
+            HExpr wide = BitsOfValue(IntValue(other), other.Type.Bytes());
+            foreach (FieldSlot slot in set)
+                Emit(new HAssign(new HField { Object = new HLocal(copy) { Type = structType }, Field = slot.Field, DeclaringType = structType, Type = slot.Type },
+                    ExtractPart(wide, slot.Offset, slot.Size, slot.Type)), _node?.Addr ?? 0);
+            return new SVal(new HLocal(copy) { Type = structType });
+        }
+        return null;
+    }
+
+    /// <summary>The bits a value can have set (every bit where that is not known).</summary>
+    private static ulong PossibleBits(Node n, int depth)
+    {
+        ulong width = n.Type.Bytes() >= 8 ? ulong.MaxValue : (1UL << (n.Type.Bytes() * 8)) - 1;
+        if (depth > 6) return width;
+        switch (n.Op)
+        {
+            case Op.Const: return n.UImm & width;
+            case Op.ZExt: return PossibleBits(n.In[0], depth + 1) & ((1UL << (n.In[0].Type.Bytes() * 8)) - 1);
+            case Op.And when n.In[1].IsConst: return PossibleBits(n.In[0], depth + 1) & n.In[1].UImm;
+            case Op.And: return PossibleBits(n.In[0], depth + 1) & PossibleBits(n.In[1], depth + 1);
+            case Op.Or: return PossibleBits(n.In[0], depth + 1) | PossibleBits(n.In[1], depth + 1);
+            case Op.Shl when n.In[1].IsConst && n.In[1].UImm < 64: return (PossibleBits(n.In[0], depth + 1) << (int)n.In[1].UImm) & width;
+            case Op.ShrU when n.In[1].IsConst && n.In[1].UImm < 64: return PossibleBits(n.In[0], depth + 1) >> (int)n.In[1].UImm;
+            default: return width;
+        }
     }
 
     private static readonly bool NoWholeStructTruncation = Environment.GetEnvironmentVariable("REWIND_NO_WHOLE_STRUCT_TRUNCATION") != null;

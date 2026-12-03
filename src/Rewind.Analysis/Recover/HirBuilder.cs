@@ -2209,6 +2209,16 @@ public sealed partial class HirBuilder
 
     private void EmitReturn(Node ret)
     {
+        // A value is returned but the code sets none: the function ends by jumping to code taken for one that gives
+        // nothing back (runtime support folded with the function that was meant - a write barrier's code serving
+        // as a native method's).
+        if (ret.In.Length == 0 && _abi.Return is not (ReturnKind.Void or ReturnKind.Buffer))
+        {
+            const string unset = "the value returned is never set";
+            Problem(unset);
+            Emit(new HReturn(Site(new HOpaque("undefined") { Type = _abi.ReturnType }, unset)), ret.Addr);
+            return;
+        }
         switch (_abi.Return)
         {
             case ReturnKind.Void:

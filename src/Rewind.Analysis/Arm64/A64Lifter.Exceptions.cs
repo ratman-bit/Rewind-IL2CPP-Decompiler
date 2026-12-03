@@ -28,6 +28,7 @@ public sealed partial class A64Lifter
     private static readonly bool NoLateTryStarts = Environment.GetEnvironmentVariable("REWIND_NO_LATE_TRY_STARTS") != null;
     private static readonly bool NoPadCopies = Environment.GetEnvironmentVariable("REWIND_NO_PAD_COPIES") != null;
     private static readonly bool NoEnclosingRegions = Environment.GetEnvironmentVariable("REWIND_NO_ENCLOSING_REGIONS") != null;
+    private static readonly bool NoSharedEntryGates = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_ENTRY_GATES") != null;
     private static readonly bool EhDebug = Environment.GetEnvironmentVariable("REWIND_EH_DEBUG") != null;
     /// <summary>Addresses where a try statement begins inside what would be one block: blocks are cut there (see Lift).</summary>
     private readonly HashSet<ulong> _lateStarts = [], _newStarts = [];
@@ -469,7 +470,8 @@ public sealed partial class A64Lifter
 
         // Outermost first: a region's code is carved out of the scope its try statement is in.
         var made = new List<(int Region, Block Entry, List<Block> Outside, HashSet<Block> Body)>();
-        foreach (var (t, entry, body) in found.OrderByDescending(f => f.Body.Count))
+        // (Of two with the same code, the one that protects the other's catch is around it.)
+        foreach (var (t, entry, body) in found.OrderByDescending(f => f.Body.Count).ThenByDescending(f => handlerCalls.Any(h => h.Region == f.Region && h.Handler != f.Region)))
         {
             int outer = entry.Scope;
             if (body.Any(b => b.Scope != outer)) return Fail("try regions overlap");
@@ -555,14 +557,17 @@ public sealed partial class A64Lifter
             _fn.Blocks.Add(gate);
             var landing = new Block { Id = _fn.Blocks.Count, Start = pads[primary[t]], End = pads[primary[t]], Scope = 2 * t + 1 };
             _fn.Blocks.Add(landing);
-            foreach (Block p in outside)
+            // (The ways in as they are now: where a region around this one begins at the same block, its gate - made
+            // just before - is what leads in, and the ways in found before lead to that gate.)
+            List<Block> waysIn = NoSharedEntryGates ? outside : entry.Preds.Where(p => !body.Contains(p)).ToList();
+            foreach (Block p in waysIn)
                 for (int i = 0; i < p.Succs.Count; i++)
                     if (ReferenceEquals(p.Succs[i], entry))
                     {
                         p.Succs[i] = gate;
                         gate.Preds.Add(p);
                     }
-            entry.Preds.RemoveAll(outside.Contains);
+            entry.Preds.RemoveAll(waysIn.Contains);
             gate.Succs.Add(landing);
             landing.Preds.Add(gate);
             gate.Succs.Add(entry);

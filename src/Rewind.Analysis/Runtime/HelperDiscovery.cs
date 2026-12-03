@@ -53,6 +53,8 @@ public static class HelperDiscovery
         return added;
     }
 
+    private static readonly bool NoBorrowedMath = Environment.GetEnvironmentVariable("REWIND_NO_BORROWED_MATH") != null;
+
     public static DiscoveredHelpers Discover(Il2CppModel model, IEnumerable<string> signatureFiles, Action<string> log)
     {
         var context = new ModelCodeContext(model);
@@ -98,12 +100,45 @@ public static class HelperDiscovery
             // The library made for this very version settles it when it recognizes the runtime at all.
             if (exact && kinds >= 20) break;
         }
+        // The C runtime's math functions (logf, powf, ...) are linked into a build only where its code calls them, so
+        // the library taken may lack ones the game uses while a library made from another project, with the same
+        // compiler's runtime, has them. Those are taken from the other libraries where their code is identical
+        // (exact matches only), at addresses nothing else was named for.
+        if (best != null)
+        {
+            int borrowed = BorrowMath(best.Helpers, libraries.Where(l => Path.GetFileName(l.File) != best.Source).OrderBy(l => DistanceTo(l.Library)).Select(l => l.Library),
+                index, image, candidates, context.FunctionStarts.Where(context.IsManaged));
+            if (borrowed != 0) log($"signatures: {borrowed} math functions of the C runtime found by other libraries");
+        }
         // No library for this platform (or none at all): what can be found without one still is.
         best ??= new DiscoveredHelpers(new RuntimeHelpers(), context, "no signature library (found by their use alone)", 0, false);
         if (AddImportStubs(image, best.Helpers) > 0)
             best = best with { Kinds = best.Helpers.ByAddress.Values.Select(i => i.Kind).Distinct().Count() };
         foreach (string found in Complete(model, context, index, best.Helpers)) log(found);
         return best with { Kinds = best.Helpers.ByAddress.Values.Select(i => i.Kind).Distinct().Count() };
+    }
+
+    /// <summary>
+    /// The C runtime's math functions found by other libraries of the same platform, where their code is identical to
+    /// the library's (exact matches only), at addresses <paramref name="helpers"/> names nothing for; added to it.
+    /// </summary>
+    public static int BorrowMath(RuntimeHelpers helpers, IEnumerable<HelperLibrary> others, CodeIndex index, NativeImage image, ulong[] candidates,
+        IEnumerable<ulong> managed)
+    {
+        if (NoBorrowedMath) return 0;
+        int borrowed = 0;
+        foreach (HelperLibrary library in others)
+        {
+            RuntimeHelpers other = library.Match(index, image, candidates, out HelperMatchReport report, managed);
+            foreach (var (address, info) in other.ByAddress)
+                if (info.Kind == HelperKind.MathFunction && helpers.At(address) == null &&
+                    report.Stage.TryGetValue(address, out MatchStage stage) && stage == MatchStage.Exact)
+                {
+                    helpers.Add(address, info);
+                    borrowed++;
+                }
+        }
+        return borrowed;
     }
 
     /// <summary>

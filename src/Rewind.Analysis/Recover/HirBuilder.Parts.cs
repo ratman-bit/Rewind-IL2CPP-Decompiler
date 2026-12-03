@@ -237,6 +237,9 @@ public sealed partial class HirBuilder
     /// <summary>The value a field of the given type has when its bytes are <paramref name="bits"/> (an integer of the field's width).</summary>
     private HExpr ValueFromBits(HExpr bits, TypeSig type, int size)
     {
+        // (A choice among constants: the same choice among the floats they are the bits of.)
+        if (bits is HSelect && (ReferenceEquals(type, _float) || ReferenceEquals(type, _double)) && FloatChoice(bits, ReferenceEquals(type, _float)) is { } choice)
+            return choice;
         if (ReferenceEquals(type, _float))
         {
             if (bits is HConst { Value: int or long } c) return new HConst(BitConverter.Int32BitsToSingle((int)Convert.ToInt64(c.Value)), _float);

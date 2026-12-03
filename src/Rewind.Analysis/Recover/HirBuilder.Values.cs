@@ -1054,6 +1054,18 @@ public sealed partial class HirBuilder
         }
     }
 
+    private static readonly bool NoFloatChoices = Environment.GetEnvironmentVariable("REWIND_NO_FLOAT_CHOICES") != null;
+
+    /// <summary>A choice (perhaps nested) among integer constants, as the same choice among the floats with those bits; null otherwise.</summary>
+    private HExpr? FloatChoice(HExpr e, bool single) => e switch
+    {
+        HConst { Value: int i } when single => new HConst(BitConverter.Int32BitsToSingle(i), _float),
+        HConst { Value: long l } when !single => new HConst(BitConverter.Int64BitsToDouble(l), _double),
+        HSelect s when !NoFloatChoices && FloatChoice(s.WhenTrue, single) is { } a && FloatChoice(s.WhenFalse, single) is { } b =>
+            new HSelect(s.Condition, a, b) { Type = single ? _float : _double },
+        _ => null,
+    };
+
     private Sem BitsToFloatSem(Node n)
     {
         Sem s = Eval(n.In[0]);
@@ -1066,6 +1078,10 @@ public sealed partial class HirBuilder
                 return new SVal(new HConst(BitConverter.Int32BitsToSingle(i), _float));
             case SVal { Expr: HConst c } when c.Value is long l && n.Type == VT.F64:
                 return new SVal(new HConst(BitConverter.Int64BitsToDouble(l), _double));
+            // A choice among the bits of constants (a table of floats read by an index: "flag ? 9.5f : 22.3f"): the
+            // choice among the floats.
+            case SVal { Expr: HSelect choice } when !NoFloatChoices && FloatChoice(choice, n.Type == VT.F32) is { } floats:
+                return new SVal(floats);
             // A merged value no way in gave a type (each one a number: the bits of 1f here, of -1f there),
             // read as a float: it is a float. Declared as a number all the same, it is noted for the next build
             // to declare it a float (RefineFloatPhis); until then its bits are read as one.

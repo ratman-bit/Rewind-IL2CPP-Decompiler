@@ -7,6 +7,7 @@ public sealed partial class Normalizer
 {
     /// <summary>Lookup tables longer than this stay loads, and so do those with more entries than MaxTableTests apart from the commonest.</summary>
     private const int MaxTableEntries = 256, MaxTableTests = 32;
+    private static readonly bool NoTruthIndexes = Environment.GetEnvironmentVariable("REWIND_NO_TRUTH_INDEXES") != null;
 
     /// <summary>
     /// A switch that only picks a value is compiled (by clang above all) into a table of those values in
@@ -28,7 +29,10 @@ public sealed partial class Normalizer
                 if (!TableRead(load.In[0], size, out ulong table, out Node index)) continue;
                 // The value compared with the bound: the index itself or what was widened into it.
                 Node compared = index.Op is Op.ZExt or Op.SExt ? index.In[0] : index;
-                if (Bound(b, index, compared) is not long last || last >= MaxTableEntries) continue;
+                // (A truth value widened with zeros needs no check: it is 0 or 1 - "flag ? a : b" read from a
+                // table of the two.)
+                long? bound = !NoTruthIndexes && index.Op == Op.ZExt && compared.Type == VT.I1 ? 1 : Bound(b, index, compared);
+                if (bound is not long last || last >= MaxTableEntries) continue;
                 var entries = new long[last + 1];
                 if (!ReadTable(table, size, entries)) continue;
 
@@ -41,9 +45,14 @@ public sealed partial class Normalizer
                 for (long e = last; e >= 0; e--)
                 {
                     if (entries[e] == otherwise) continue;
-                    Node k = _fn.NewNode(Op.Const, compared.Type, null);
-                    k.Imm = e;
-                    Node test = NewNodeAt(b, at++, Op.CmpEq, VT.I1, load.Addr, compared, k);
+                    Node test;
+                    if (compared.Type == VT.I1 && e == 1) test = compared; // (the truth value itself)
+                    else
+                    {
+                        Node k = _fn.NewNode(Op.Const, compared.Type, null);
+                        k.Imm = e;
+                        test = NewNodeAt(b, at++, Op.CmpEq, VT.I1, load.Addr, compared, k);
+                    }
                     result = NewNodeAt(b, at++, Op.Select, load.Type, load.Addr, test, _b.Const(load.Type, entries[e]), result);
                 }
                 _replace[load] = result;

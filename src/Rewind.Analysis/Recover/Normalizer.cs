@@ -74,10 +74,18 @@ public sealed partial class Normalizer(ProgramAnalysis program)
             changed |= CollapsePInvokeTargets();
             // (A slot whose address only now is a constant - read through a merge that collapsed - is a slot too.)
             if (!NoLateSlotLoads && LateSlotLoads()) changed = true;
+            // (Tests of a class's constructor that only now read a named class: through a slot read late, or in
+            // code copied for each way in.)
+            if (!NoLateClassTests && AssumeClassesInitialized())
+            {
+                ApplyReplacements();
+                changed = true;
+            }
         }
         return _result;
     }
 
+    private static readonly bool NoLateClassTests = Environment.GetEnvironmentVariable("REWIND_NO_LATE_CLASS_TESTS") != null;
     private static readonly bool NoLateSlotLoads = Environment.GetEnvironmentVariable("REWIND_NO_LATE_SLOT_LOADS") != null;
 
     private bool LateSlotLoads()
@@ -590,10 +598,11 @@ public sealed partial class Normalizer(ProgramAnalysis program)
     /// ("if (!klass->cctor_finished) run it"). Managed code has no such check - the runtime sees to it - and the
     /// call that would run the constructor is already gone, so the check reads as "it has run".
     /// </summary>
-    private void AssumeClassesInitialized()
+    private bool AssumeClassesInitialized()
     {
         int flag = program.Klass.CctorFinished;
-        if (flag <= 0) return;
+        if (flag <= 0) return false;
+        bool any = false;
         foreach (Block b in _fn.Blocks)
         {
             foreach (Node n in b.Nodes)
@@ -606,9 +615,11 @@ public sealed partial class Normalizer(ProgramAnalysis program)
                 if (!NamedClass(Resolve(address.In[0]), 0)) continue;
                 _replace[n] = _b.Const(VT.I32, 1);
                 n.Dead = true;
+                any = true;
             }
             b.Nodes.RemoveAll(n => n.Dead);
         }
+        return any;
     }
 
     private bool NamedClass(Node klass, int depth)

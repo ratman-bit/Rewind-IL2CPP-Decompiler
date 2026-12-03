@@ -36,7 +36,7 @@ internal static class ListAddFolding
         // (Not in List itself: there these are its own fields.)
         if (IsList(method.Method.DeclaringType)) return 0;
         int folded = 0;
-        for (int round = 0; round < 64; round++)
+        for (int round = 0; round < 256; round++)
         {
             var predecessors = Predecessors(method);
             bool any = false;
@@ -47,6 +47,14 @@ internal static class ListAddFolding
                     any = true;
                     break;
                 }
+            // (Adds one after another: their parts as the compiler merged them taken apart again, which lets each fold.)
+            if (!any && !NoChains)
+                foreach (HBlock block in method.Blocks.ToList())
+                    if (PrepareChain(method, block, predecessors) || SplitCommonTail(method, block, predecessors))
+                    {
+                        any = true;
+                        break;
+                    }
             if (!any) break;
         }
         if (folded != 0) HirCleanup.RemoveUnreachable(method);
@@ -149,7 +157,7 @@ internal static class ListAddFolding
             .FirstOrDefault(m => m.Name == "Add" && !m.IsStatic && m.Parameters.Length == 1);
         if (add == null) return false;
         TypeSig? listType = list is HLocal { Variable: var listVar } ? listVar.Type : list!.Type;
-        var call = new HCall { Method = add, DeclaringType = listType is GenericInstSig ? listType : null, This = list, Arguments = [item!], Type = add.ReturnType };
+        var call = new HCall { Method = add, Virtual = add.IsVirtual, DeclaringType = listType is GenericInstSig ? listType : null, This = list, Arguments = [item!], Type = add.ReturnType };
 
         // The count: still read where the caller uses it later, as Count (it is the size before the Add).
         bool countUsedElsewhere = count is HLocal { Variable: var countVar } && countAt >= 0 && Mentions(method, countVar) > 4;
@@ -309,7 +317,7 @@ internal static class ListAddFolding
             foreach (int i in remove) head.Statements.RemoveAt(i);
             head.Statements.RemoveAt(head.Statements.Count - 1); // the test
             foreach (HStmt st in resize.Statements.Take(n - 2)) head.Statements.Add(st);
-            head.Statements.Add(new HEval(new HCall { Method = add, DeclaringType = listType is GenericInstSig ? listType : null, This = list, Arguments = [item], Type = add.ReturnType }) { Address = address });
+            head.Statements.Add(new HEval(new HCall { Method = add, Virtual = add.IsVirtual, DeclaringType = listType is GenericInstSig ? listType : null, This = list, Arguments = [item], Type = add.ReturnType }) { Address = address });
             head.Statements.Add(new HJump(next) { Address = address });
             method.Locals.Remove(items);
             foreach (HVar temp in temporaries) method.Locals.Remove(temp);
@@ -317,6 +325,145 @@ internal static class ListAddFolding
             return true;
         }
         return false;
+    }
+
+    private static readonly bool NoChains = Environment.GetEnvironmentVariable("REWIND_NO_LIST_ADD_CHAINS") != null;
+
+    /// <summary>"list._size = count + 1" and "items[count] = x" (in either order): the list, the items, the count.</summary>
+    private static bool StoresPair(HStmt a, HStmt b, out HExpr? list, out HVar? items, out HField? size)
+    {
+        list = null;
+        items = null;
+        size = null;
+        HAssign? sized = null, stored = null;
+        foreach (HStmt s in new[] { a, b })
+        {
+            if (s is HAssign { Target: HField { Field.Name: "_size", Field.DeclaringType: var owner } } x && IsList(owner)) sized = x;
+            else if (s is HAssign { Target: HElement { Array: HLocal } } e) stored = e;
+        }
+        if (sized == null || stored == null || sized.Value is not HBinary { Op: HBinaryOp.Add, Left: var c, Right: HConst { Value: 1 } }) return false;
+        var element = (HElement)stored.Target;
+        if (!HirCleanup.Same(Strip(element.Index), Strip(c))) return false;
+        size = (HField)sized.Target;
+        list = size.Object;
+        items = ((HLocal)element.Array).Variable;
+        return list != null && StableList(list);
+    }
+
+    /// <summary>
+    /// The way with room of one Add going straight on into the next Add of the same list, as the compiler merges
+    /// two Adds one after another: after the two stores of the first come the count of changes made one more and
+    /// the items taken over ("next = items": the array did not change), and then a block of its own - reached from
+    /// here alone - with the next Add's size read and test. Taken apart again: that block joined to this one, the
+    /// items read from the list as the next Add reads them. Nothing in between can have changed them: no call, no
+    /// store but the list's size, its element and its count of changes.
+    /// </summary>
+    private static bool PrepareChain(HMethod method, HBlock fits, Dictionary<HBlock, int> predecessors)
+    {
+        List<HStmt> st = fits.Statements;
+        if (st.Count < 4 || st[^1] is not HJump { Target: var on } || ReferenceEquals(on, fits) || predecessors.GetValueOrDefault(on) != 1 ||
+            predecessors.GetValueOrDefault(fits) != 1 || on.Scope != fits.Scope || on.Statements.Count == 0)
+            return false;
+        if (!StoresPair(st[0], st[1], out HExpr? list, out HVar? items, out HField? size) || list == null || items == null || size == null) return false;
+        // The block before: its test leads here, and it read the items from the list.
+        bool read = false;
+        foreach (HBlock block in method.Blocks)
+            if (block.Statements is [.., HBranch { WhenTrue: var t, WhenFalse: var f }] && (ReferenceEquals(t, fits) || ReferenceEquals(f, fits)))
+                read = block.Statements.Any(s => s is HAssign { Target: HLocal { Variable: var v }, Value: var value } && ReferenceEquals(v, items) && IsListField(value, list, "_items"));
+        if (!read) return false;
+        var aliases = new List<int>();
+        for (int i = 2; i < st.Count - 1; i++)
+        {
+            HStmt s = st[i];
+            if (s is HAssign { Target: var t, Value: HBinary { Op: HBinaryOp.Add, Left: var old, Right: HConst { Value: 1 } } } &&
+                IsListField(t, list, "_version") && IsListField(old, list, "_version"))
+                continue;
+            if (s is HAssign { Target: HLocal { Variable: var alias }, Value: HLocal { Variable: var from } } && ReferenceEquals(from, items) && !ReferenceEquals(alias, items))
+            {
+                aliases.Add(i);
+                continue;
+            }
+            if (s is HAssign { Target: HLocal { Variable: var local }, Value: var value } && Quiet(value) && !MentionsExpr(value, list) && !HoldsList(list, local) &&
+                !ConstructorFolding.Mentions(s, items))
+                continue;
+            return false;
+        }
+        if (aliases.Count == 0) return false;
+        FieldDef? itemsField = size.Field.DeclaringType.Fields.FirstOrDefault(f => f.Name == "_items" && !f.IsStatic);
+        if (itemsField == null) return false;
+        foreach (int i in aliases)
+        {
+            var alias = (HAssign)st[i];
+            st[i] = new HAssign(alias.Target, new HField { Object = HirCopy.Of(list), Field = itemsField, DeclaringType = size.DeclaringType, Type = items.Type }) { Address = alias.Address };
+        }
+        st.RemoveAt(st.Count - 1);
+        st.AddRange(on.Statements);
+        on.Statements.Clear();
+        method.Blocks.Remove(on);
+        return true;
+    }
+
+    /// <summary>
+    /// The two ways of an Add that do the same thing after their own part before they meet - the next Add of the
+    /// list, made on both - with that part each ("_size = count + 1; items[count] = x" with room,
+    /// "AddWithResize(x)" without), then the same statements: those statements moved to a block of their own both
+    /// ways go to. Done either way, they are done after the Add's own part; the Add then has its usual shape.
+    /// </summary>
+    private static bool SplitCommonTail(HMethod method, HBlock head, Dictionary<HBlock, int> predecessors)
+    {
+        if (head.Statements is not [.., HBranch branch]) return false;
+        foreach (bool roomWhenTrue in new[] { true, false })
+        {
+            HBlock fits = roomWhenTrue ? branch.WhenTrue : branch.WhenFalse, resize = roomWhenTrue ? branch.WhenFalse : branch.WhenTrue;
+            if (ReferenceEquals(fits, resize) || predecessors.GetValueOrDefault(fits) != 1 || predecessors.GetValueOrDefault(resize) != 1 ||
+                fits.Scope != head.Scope || resize.Scope != head.Scope)
+                continue;
+            List<HStmt> a = fits.Statements, b = resize.Statements;
+            if (a.Count < 4 || a[^1] is not HJump { Target: var nextA } || b.Count < 3 || b[^1] is not HJump { Target: var nextB }) continue;
+            if (!StoresPair(a[0], a[1], out HExpr? list, out _, out _) || list == null) continue;
+            // The way without room: AddWithResize of the list (perhaps after its item put together in a temporary).
+            int own = b[0] is HEval { Expression: HCall { Method.Name: "AddWithResize", This: { } on } } && HirCleanup.Same(on, list) ? 1
+                : b.Count >= 4 && b[0] is HAssign { Target: HLocal } && b[1] is HEval { Expression: HCall { Method.Name: "AddWithResize", This: { } on2 } } && HirCleanup.Same(on2, list) ? 2
+                : 0;
+            if (own == 0) continue;
+            int tail = a.Count - 3;
+            if (tail != b.Count - own - 1 || tail <= 0 || !ReferenceEquals(PastJumps(nextA), PastJumps(nextB))) continue;
+            bool same = true;
+            for (int i = 0; i < tail && same; i++) same = SameStatement(a[2 + i], b[own + i]);
+            if (!same) continue;
+            var common = new HBlock { Id = method.Blocks.Max(x => x.Id) + 1, Scope = head.Scope };
+            common.Statements.AddRange(a.Skip(2));
+            a.RemoveRange(2, a.Count - 2);
+            a.Add(new HJump(common) { Address = common.Statements[0].Address });
+            b.RemoveRange(own, b.Count - own);
+            b.Add(new HJump(common) { Address = common.Statements[0].Address });
+            method.Blocks.Add(common);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Two statements that do the same: the same calls of the same methods on the same values included.</summary>
+    private static bool SameStatement(HStmt a, HStmt b) => (a, b) switch
+    {
+        (HEval x, HEval y) => SameCode(x.Expression, y.Expression),
+        (HAssign x, HAssign y) => SameCode(x.Target, y.Target) && SameCode(x.Value, y.Value),
+        _ => false,
+    };
+
+    private static bool SameCode(HExpr? a, HExpr? b)
+    {
+        if (a is HCall x && b is HCall y)
+            // (Whether the call is virtual says something only of a virtual method: any other is called the same way.)
+            return ReferenceEquals(x.Method, y.Method) && (x.Virtual == y.Virtual || !x.Method.IsVirtual) && x.DeclaringType?.Key == y.DeclaringType?.Key &&
+                   x.Constrained?.Key == y.Constrained?.Key && x.MethodArguments.Length == y.MethodArguments.Length &&
+                   x.MethodArguments.Zip(y.MethodArguments).All(p => p.First.Key == p.Second.Key) &&
+                   (x.This == null ? y.This == null : SameCode(x.This, y.This)) && x.Arguments.Length == y.Arguments.Length &&
+                   x.Arguments.Zip(y.Arguments).All(p => SameCode(p.First, p.Second));
+        if (a is HNewObject n && b is HNewObject m)
+            return ReferenceEquals(n.Constructor, m.Constructor) && n.DeclaringType?.Key == m.DeclaringType?.Key && n.Arguments.Length == m.Arguments.Length &&
+                   n.Arguments.Zip(m.Arguments).All(p => SameCode(p.First, p.Second));
+        return HirCleanup.Same(a, b);
     }
 
     /// <summary>The array element a store goes to, directly or into one of its fields.</summary>

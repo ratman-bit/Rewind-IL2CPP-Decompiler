@@ -31,7 +31,8 @@ public static class DemandedBits
     }
 
     /// <summary>For every value of the function, the bits of it some use can tell apart; null when the analysis does not settle.</summary>
-    public static Dictionary<Node, ulong>? Compute(Function fn, Func<Node, int, ulong?>? argumentBits = null)
+    /// <param name="returnsNothing">The function gives nothing back (its method is void): what is left in the return registers is no use of it.</param>
+    public static Dictionary<Node, ulong>? Compute(Function fn, Func<Node, int, ulong?>? argumentBits = null, bool returnsNothing = false)
     {
         var demand = new Dictionary<Node, ulong>();
         ulong D(Node n) => demand.TryGetValue(n, out ulong d) ? d : 0;
@@ -120,6 +121,8 @@ public static class DemandedBits
                     case Op.Concat when input.Length == 2:
                         changed |= Need(input[0], d >> 32);
                         changed |= Need(input[1], d & 0xFFFFFFFFUL);
+                        break;
+                    case Op.Return when returnsNothing:
                         break;
                     case Op.Call or Op.TailCall when argumentBits != null:
                         for (int a = 0; a < input.Length; a++) changed |= Need(input[a], argumentBits(n, a) ?? All(input[a]));

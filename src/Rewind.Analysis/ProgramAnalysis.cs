@@ -318,13 +318,19 @@ public sealed class ProgramAnalysis
         }
     });
 
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Address, int Variable), ulong?> _parameterBits = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Address, int Variable, bool ReturnsNothing), ulong?> _parameterBits = new();
 
     /// <summary>
     /// The bits of a register the function at an address can look at as it is entered (0 when it never reads it):
     /// what its own code does with the value, every use followed (Passes.DemandedBits). Null when it cannot be lifted.
     /// </summary>
-    public ulong? ParameterBits(ulong address, int variable) => _parameterBits.GetOrAdd((address, variable), key =>
+    public ulong? ParameterBits(ulong address, int variable) => ParameterBits(address, variable, returnsNothing: false);
+
+    /// <summary>
+    /// The bits of a register argument the function at an address uses. With <paramref name="returnsNothing"/>
+    /// (its method is void) a register only passed on to the return - left as it was - counts as unused.
+    /// </summary>
+    public ulong? ParameterBits(ulong address, int variable, bool returnsNothing) => _parameterBits.GetOrAdd((address, variable, returnsNothing), key =>
     {
         try
         {
@@ -332,7 +338,7 @@ public sealed class ProgramAnalysis
             if (fn.Blocks.Count == 0 || fn.Problems.Count != 0) return null;
             Passes.DeadCode.Run(fn);
             if (!fn.Params.TryGetValue(key.Variable, out Node? value)) return 0;
-            return Passes.DemandedBits.Compute(fn) is { } demand ? demand.GetValueOrDefault(value) : null;
+            return Passes.DemandedBits.Compute(fn, returnsNothing: key.ReturnsNothing) is { } demand ? demand.GetValueOrDefault(value) : null;
         }
         catch (Exception)
         {

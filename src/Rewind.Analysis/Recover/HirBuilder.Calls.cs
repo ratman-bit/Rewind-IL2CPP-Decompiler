@@ -95,7 +95,8 @@ public sealed partial class HirBuilder
     /// </summary>
     private bool UnreadMisfit(Node call, AbiParam p, int position, TypeSig type)
     {
-        if (NoUnreadMisfits || p.Pass != PassKind.Integer || IntAt(call, position) is not { } given) return false;
+        // (A struct handed over by address counts as a number here: the register holds the address.)
+        if (NoUnreadMisfits || !(p.Pass == PassKind.Integer || (p.Pass == PassKind.Indirect && !NoUnreadIndirect)) || IntAt(call, position) is not { } given) return false;
         // (A number taken where the register holds the runtime's own data - a class, a method's record, a vtable: no
         // value of the program's at all - is the same, and for the same reason.)
         // (Told by the value's shape alone: evaluated here, ahead of its own use, its meaning would be fixed too early.)
@@ -108,6 +109,8 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoUnreadMetadataNumbers = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_METADATA_NUMBERS") != null;
+    private static readonly bool NoVoidReturnReads = Environment.GetEnvironmentVariable("REWIND_NO_VOID_RETURN_READS") != null;
+    private static readonly bool NoUnreadIndirect = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_INDIRECT") != null;
     private static readonly bool NoUnreadMisfits = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_MISFITS") != null;
 
     private bool UnsetAndUnread(Node call, AbiParam p, int position, bool anyValue = false)
@@ -124,7 +127,7 @@ public sealed partial class HirBuilder
             node = Input(call, ArgSlotKind.FloatReg, register * 4);
             variable = _fn.Regs.FloatLane(register, 0);
         }
-        else if (p.Pass == PassKind.Integer)
+        else if (p.Pass == PassKind.Integer || (p.Pass == PassKind.Indirect && !NoUnreadIndirect))
         {
             int register = _fn.Regs.IntRegisterOf(position);
             if (register < 0 || register >= _fn.Regs.IntArgs.Length) return false;
@@ -133,7 +136,9 @@ public sealed partial class HirBuilder
         }
         else return false;
         if (node == null || (!anyValue && !(node.Op == Op.Undef || (node.Op == Op.Param && Eval(node) is SJunk)))) return false;
-        return _p.ParameterBits(target, variable) == 0;
+        // (A method that gives nothing back may leave the register as it was for its return: that is no read.)
+        bool returnsNothing = !NoVoidReturnReads && ChosenCalls.TryGetValue(call, out var chosen) && chosen.Abi.Return == ReturnKind.Void;
+        return _p.ParameterBits(target, variable, returnsNothing) == 0;
     }
 
     private HExpr Missing(TypeSig type, Node? call = null, int position = -1)

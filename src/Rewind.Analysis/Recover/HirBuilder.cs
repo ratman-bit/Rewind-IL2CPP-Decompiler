@@ -385,6 +385,7 @@ public sealed partial class HirBuilder
     private static readonly bool NoLazyLostRegisters = Environment.GetEnvironmentVariable("REWIND_NO_LAZY_LOST_REGISTERS") != null;
     private static readonly bool NoStructSlots = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_SLOTS") != null;
     private static readonly bool NoBoolConflicts = Environment.GetEnvironmentVariable("REWIND_NO_BOOL_CONFLICTS") != null;
+    private static readonly bool NoPartSnapshots = Environment.GetEnvironmentVariable("REWIND_NO_PART_SNAPSHOTS") != null;
 
     private void CheckFrameVariables()
     {
@@ -1013,6 +1014,7 @@ public sealed partial class HirBuilder
         CheckFrameVariables();
         CheckStructAssignments();
         foreach (var (offset, type) in _frameTypes) _h.FrameTypes[offset] = type;
+        if (!NoReleasedSnapshots) ReleaseSnapshots();
         HirCleanup.Run(_h);
         if (HirCleanup.CheckTryRegions(_h) is { } broken) Problem("exception handling not reconstructed: " + broken);
         return _h;
@@ -2007,6 +2009,93 @@ public sealed partial class HirBuilder
         }
     }
 
+    /// <summary>Temporaries holding a part of a struct read in one go (see Materialize), each read where it was loaded.</summary>
+    private readonly HashSet<HVar> _partSnapshots = [];
+    private static readonly bool NoReleasedSnapshots = Environment.GetEnvironmentVariable("REWIND_NO_RELEASED_SNAPSHOTS") != null;
+
+    /// <summary>
+    /// A part read into a temporary where nothing could change it before the temporary is used: the part itself where
+    /// it is used, as it would be written. Only for a field of a struct in a variable of the method (or a parameter),
+    /// used in the same block, and with nothing in between that writes the variable, hands it to a call or takes its
+    /// address - nor, where its address is taken anywhere, a call or a store through a pointer.
+    /// </summary>
+    private void ReleaseSnapshots()
+    {
+        if (_partSnapshots.Count == 0) return;
+        var statementsNaming = new Dictionary<HVar, int>();
+        foreach (HBlock block in _h.Blocks)
+            foreach (HStmt st in block.Statements)
+            {
+                var named = new HashSet<HVar>();
+                FinallyFolding.Visit(st, x => { if (x is HLocal l) named.Add(l.Variable); });
+                foreach (HVar v in named) statementsNaming[v] = statementsNaming.GetValueOrDefault(v) + 1;
+            }
+        static HExpr RootOf(HExpr e)
+        {
+            while (e is HField { Object: { } o } f && !f.Field.IsStatic) e = o;
+            return e;
+        }
+        bool Rooted(HExpr e, HExpr root) => HirCleanup.Same(RootOf(e), root);
+        bool AddressTakenAnywhere(HExpr root)
+        {
+            bool taken = false;
+            foreach (HBlock block in _h.Blocks)
+                foreach (HStmt st in block.Statements)
+                    FinallyFolding.Visit(st, x => taken |= x is HAddressOf a && Rooted(a.Target, root));
+            return taken;
+        }
+        foreach (HBlock block in _h.Blocks)
+        {
+            List<HStmt> s = block.Statements;
+            for (int i = 0; i < s.Count; i++)
+            {
+                if (s[i] is not HAssign { Target: HLocal { Variable: var t }, Value: HField read } || !_partSnapshots.Contains(t) || !IsPure(read)) continue;
+                HExpr root = RootOf(read);
+                if (!(root is HLocal { Variable.Type: var lt } && IsStructType(lt)) && !(root is HArg { Type: var at } && IsStructType(at))) continue;
+                // Its uses: in this block, after it.
+                var uses = new List<int>();
+                for (int j = i + 1; j < s.Count; j++)
+                    if (ConstructorFolding.Mentions(s[j], t))
+                        uses.Add(j);
+                if (uses.Count == 0 || statementsNaming.GetValueOrDefault(t) != uses.Count + 1) continue;
+                if (uses.Any(j => s[j] is HAssign { Target: HLocal { Variable: var again } } && ReferenceEquals(again, t))) continue;
+                bool taken = AddressTakenAnywhere(root);
+                bool disturbed = false;
+                for (int j = i + 1; j < uses[^1] && !disturbed; j++)
+                {
+                    HStmt st = s[j];
+                    if (st is HAssign { Target: var target } && Rooted(target, root)) disturbed = true;
+                    FinallyFolding.Visit(st, x =>
+                    {
+                        if (x is HAddressOf a && Rooted(a.Target, root)) disturbed = true;
+                        else if (x is HCall { This: { } receiver } && Rooted(receiver, root)) disturbed = true;
+                        else if (taken && x is HCall or HNewObject) disturbed = true;
+                    });
+                    if (taken && st is HAssign { Target: var through } && RootOf(through) is HDeref) disturbed = true;
+                }
+                if (disturbed) continue;
+                foreach (int j in uses) RewriteStatement(s[j], x => x is HLocal { Variable: var v } && ReferenceEquals(v, t) ? HirCopy.Of(read) : null);
+                s.RemoveAt(i--);
+            }
+        }
+    }
+
+    private static void RewriteStatement(HStmt st, Func<HExpr, HExpr?> map)
+    {
+        switch (st)
+        {
+            case HAssign a:
+                if (a.Target is not HLocal) a.Target = EnumeratorLoops.Rewrite(a.Target, map);
+                a.Value = EnumeratorLoops.Rewrite(a.Value, map);
+                break;
+            case HEval e: e.Expression = EnumeratorLoops.Rewrite(e.Expression, map); break;
+            case HReturn { Value: { } r } ret: ret.Value = EnumeratorLoops.Rewrite(r, map); break;
+            case HThrow { Exception: { } x } th: th.Exception = EnumeratorLoops.Rewrite(x, map); break;
+            case HBranch b: b.Condition = EnumeratorLoops.Rewrite(b.Condition, map); break;
+            case HSwitch sw: sw.Value = EnumeratorLoops.Rewrite(sw.Value, map); break;
+        }
+    }
+
     private void Materialize(Node n)
     {
         if (_sem.ContainsKey(n)) return;
@@ -2053,6 +2142,27 @@ public sealed partial class HirBuilder
                 Emit(new HAssign(new HLocal(lo) { Type = lo.Type }, p.Low), n.Addr);
                 Emit(new HAssign(new HLocal(hi) { Type = hi.Type }, p.High), n.Addr);
                 _sem[n] = new SPair(new HLocal(lo) { Type = lo.Type }, new HLocal(hi) { Type = hi.Type });
+                break;
+            }
+            case SParts parts when n.Op == Op.Load && !NoPartSnapshots && parts.Parts.Any(p => p.Value is not (HConst or HLocal or HArg)):
+            {
+                // Bytes read in one go that are several fields (of a struct the code keeps on the stack, say): each
+                // read now, so that what is stored there later - another struct copied over it - does not change what
+                // they mean where they are used.
+                var held = new List<Part>(parts.Parts.Count);
+                foreach (Part part in parts.Parts)
+                {
+                    if (part.Value is HConst or HLocal or HArg)
+                    {
+                        held.Add(part);
+                        continue;
+                    }
+                    HVar t = Temp(part.Value.Type, part.Size switch { 1 => VT.I8, 2 => VT.I16, 4 => VT.I32, _ => VT.I64 });
+                    _partSnapshots.Add(t);
+                    Emit(new HAssign(new HLocal(t) { Type = t.Type }, part.Value), n.Addr);
+                    held.Add(part with { Value = new HLocal(t) { Type = t.Type } });
+                }
+                _sem[n] = new SParts(held, parts.Size);
                 break;
             }
             default:

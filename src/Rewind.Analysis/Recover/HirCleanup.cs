@@ -53,6 +53,28 @@ public static class HirCleanup
     /// Shapes that are artefacts of how type tests compile: the same question asked twice in a row (depth
     /// check, then base class check), and a null check wrapped around "as" (which is null-safe already).
     /// </summary>
+    private static readonly bool NoRestores = Environment.GetEnvironmentVariable("REWIND_NO_RESTORES") != null;
+
+    /// <summary>
+    /// A place given back the value it has: "x = x", or "t = x; x = t" with nothing in between - a struct field read
+    /// into a temporary and written back, as the compiler moves memory it reuses. The store changes nothing.
+    /// </summary>
+    private static void DropRestores(HMethod method)
+    {
+        foreach (HBlock block in method.Blocks)
+        {
+            List<HStmt> s = block.Statements;
+            for (int i = s.Count - 1; i >= 0; i--)
+            {
+                if (s[i] is not HAssign { Target: var place, Value: var value } || !HirBuilder.IsPure(place)) continue;
+                bool same = Same(place, value) ||
+                            (i > 0 && value is HLocal { Variable: var held } && s[i - 1] is HAssign { Target: HLocal { Variable: var read }, Value: var was } &&
+                             ReferenceEquals(held, read) && Same(was, place));
+                if (same) s.RemoveAt(i);
+            }
+        }
+    }
+
     private static bool Simplify(HMethod method)
     {
         bool any = false;
@@ -264,6 +286,7 @@ public static class HirCleanup
         if (!NoConstantLocals && ConstantLocals(method)) RemoveUnreachable(method);
         for (int round = 0; round < 6 && Simplify(method); round++) { }
         RemoveUnreachable(method);
+        if (!NoRestores) DropRestores(method);
         bool changed = true;
         for (int round = 0; changed && round < 8; round++)
         {

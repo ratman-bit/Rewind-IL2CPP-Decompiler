@@ -901,6 +901,29 @@ public sealed partial class HirBuilder
         return new SVal(new HConv(zero ? HConvKind.U8 : HConvKind.I8, e) { Type = zero ? _ulong : _long });
     }
 
+    private static readonly bool NoNarrowedParts = Environment.GetEnvironmentVariable("REWIND_NO_NARROWED_PARTS") != null;
+
+    /// <summary>
+    /// The values among <paramref name="parts"/> that lie in [shift, shift + size), moved to start at 0; null when
+    /// one is cut by an end of the range, or fewer than two lie in it.
+    /// </summary>
+    private static List<Part>? NarrowedParts(List<Part> parts, int shift, int size)
+    {
+        List<Part>? within = null;
+        foreach (Part p in parts)
+        {
+            if (p.Offset + p.Size <= shift || p.Offset >= shift + size) continue;
+            if (p.Offset < shift || p.Offset + p.Size > shift + size) return null;
+            (within ??= []).Add(p with { Offset = p.Offset - shift });
+        }
+        return within is { Count: >= 2 } ? within : null;
+    }
+
+    /// <summary>Whether every use of a value is a store of it (as what is written, not where).</summary>
+    private bool OnlyStored(Node n) =>
+        _uses.TryGetValue(n, out List<Node>? users) && users.Count != 0 &&
+        users.All(u => u.Op == Op.Store && ReferenceEquals(u.In[1], n) && !ReferenceEquals(u.In[0], n));
+
     private Sem TruncSem(Node n)
     {
         Node inner = n.In[0];
@@ -925,6 +948,10 @@ public sealed partial class HirBuilder
                     foreach (Part p in parts)
                         if (p.Offset <= shift && shift + to / 8 <= p.Offset + p.Size && !IsReference(p.Value.Type) && !IsStructType(p.Value.Type))
                             return new SVal(ExtractPart(BitsOfValue(p.Value, p.Size), shift - p.Offset, to / 8, to switch { 8 => _byte, 16 => _ushort, _ => _int }));
+                // ... or several whole ones, none cut through: those values, travelling on together ("str w1" of the
+                // second word of a twelve-byte struct returned in x0 and x1: its last four fields).
+                if (!NoNarrowedParts && to is 16 or 32 && OnlyStored(n) && NarrowedParts(parts, shift, to / 8) is { } within)
+                    return new SParts(within, to / 8);
             }
         }
 

@@ -2417,6 +2417,45 @@ public sealed partial class HirBuilder
         return new SVal(new HTypeExpr(HTypeOp.IsInst, type, Value(tested)) { Type = type });
     }
 
+    private static readonly bool NoLiteralChoices = Environment.GetEnvironmentVariable("REWIND_NO_LITERAL_CHOICES") != null;
+
+    /// <summary>
+    /// A read through a selected address where some of the addresses are string literals' metadata slots:
+    /// "s = flag ? "literal" : obj.name", compiled as one read through "flag ? &amp;slot : &amp;obj.name". The read is
+    /// the choice between what each address holds - the literal, or the other address read (inside the choice,
+    /// so it is read only when chosen, as the program does). Null where no literal is among the addresses.
+    /// </summary>
+    private HExpr? LiteralChoice(Node load, Node address, int depth)
+    {
+        if (depth > 6) return null;
+        if (address.Op != Op.Select || address.In.Length != 3) return null;
+        bool literal = false;
+        HExpr? Arm(Node arm)
+        {
+            if (arm.IsConst)
+            {
+                if (_m.ResolveUsageSlot((ulong)arm.Imm) is not { Kind: UsageKind.StringLiteral } || SlotSem(arm) is not SVal { Expr: HConst text }) return null;
+                literal = true;
+                return text;
+            }
+            if (arm.Op == Op.Select)
+            {
+                HExpr? inner = LiteralChoice(load, arm, depth + 1);
+                if (inner != null) literal = true;
+                if (inner != null) return inner;
+            }
+            Node read = _fn.NewNode(Op.Load, VT.I64, load.Block, arm);
+            read.Addr = load.Addr;
+            return Eval(read) is SVal { Expr: { Type: not null } value } && !IsOpaqueLoad(value) ? value : null;
+        }
+        if (Arm(address.In[1]) is not { } whenTrue || Arm(address.In[2]) is not { } whenFalse || !literal) return null;
+        TypeSig type = whenTrue is HConst ? whenFalse.Type! : whenTrue.Type!;
+        if (!IsReference(type)) return null;
+        return new HSelect(Condition(address.In[0]), Coerce(whenTrue, type), Coerce(whenFalse, type)) { Type = type };
+    }
+
+    private static bool IsOpaqueLoad(HExpr e) => e is HOpaque { Text: var text } && text.StartsWith("load", StringComparison.Ordinal);
+
     private Sem LoadSem(Node n)
     {
         if (_spillLoads.TryGetValue(n, out int parked)) return new SFrame(parked);
@@ -2433,6 +2472,7 @@ public sealed partial class HirBuilder
             return new SVal(new HLocal(exception) { Type = exception.Type });
         }
         if (ClassDataLoad(n) is { } classData) return classData;
+        if (!NoLiteralChoices && n.Type == VT.I64 && n.In[0].Op == Op.Select && LiteralChoice(n, n.In[0], 0) is { } choice) return new SVal(choice);
         Place place = ResolvePlace(n.In[0], n.Type.Bytes());
         switch (place)
         {

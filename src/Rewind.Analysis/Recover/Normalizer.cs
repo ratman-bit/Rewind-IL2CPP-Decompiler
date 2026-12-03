@@ -407,14 +407,17 @@ public sealed partial class Normalizer(ProgramAnalysis program)
             }
             b.Nodes.RemoveAll(n => n.Dead);
         }
-        if (chosen.Count == 0) return;
-        var made = new Dictionary<Node, Node>();
-        foreach (Node n in chosen)
+        if (chosen.Count != 0)
         {
-            _replace[n] = SlotRead(Resolve(n.In[0]), made);
-            n.Dead = true;
+            var made = new Dictionary<Node, Node>();
+            foreach (Node n in chosen)
+            {
+                _replace[n] = SlotRead(Resolve(n.In[0]), made);
+                n.Dead = true;
+            }
+            foreach (Block b in _fn.Blocks) b.Nodes.RemoveAll(n => n.Dead);
         }
-        foreach (Block b in _fn.Blocks) b.Nodes.RemoveAll(n => n.Dead);
+        MixedSlotChoices();
     }
 
     // ---- helpers with no managed meaning -------------------------------------------------------------------

@@ -200,6 +200,66 @@ public sealed partial class Normalizer
         return SlotRead(slot, []);
     }
 
+    private static readonly bool NoMixedSlotChoices = Environment.GetEnvironmentVariable("REWIND_NO_MIXED_SLOT_CHOICES") != null;
+
+    /// <summary>
+    /// A read through a merge of addresses, some of them metadata slots (string literals, mostly) and the others
+    /// the address of anything else: "s = kind == A ? "literal" : room.name", compiled as one read through the
+    /// address each way chose. Where the read comes first in the merging block (nothing written or called before
+    /// it there) and every way that brings another address comes from a block that only leads here, the read is
+    /// the merge of what each way reads: the slot's value, or that way's address read at the end of its block -
+    /// the same memory at the same moment, nothing happening in between.
+    /// </summary>
+    private void MixedSlotChoices()
+    {
+        if (NoMixedSlotChoices) return;
+        var made = new Dictionary<Node, Node>();
+        bool any = false;
+        foreach (Block b in _fn.Blocks)
+        {
+            for (int i = 0; i < b.Nodes.Count; i++)
+            {
+                Node n = b.Nodes[i];
+                if (n.Dead) continue;
+                if (n.Op is Op.Store or Op.Call or Op.TailCall) break; // (what is read after this sees what it did)
+                if (n.Op != Op.Load || n.Type != VT.I64) continue;
+                Node address = Resolve(n.In[0]);
+                if (address.Op != Op.Phi || !ReferenceEquals(address.Block, b) || address.In.Length != b.Preds.Count || address.In.Length > 16) continue;
+                bool slots = false, others = true;
+                for (int k = 0; k < address.In.Length && others; k++)
+                {
+                    if (IsSlotChoice(Resolve(address.In[k]), 0, [])) slots = true;
+                    else others = b.Preds[k] is { Succs.Count: 1 } from && !ReferenceEquals(from, b) && from.Terminator is { Op: Op.Jump };
+                }
+                if (!slots || !others) continue;
+                var inputs = new Node[address.In.Length];
+                for (int k = 0; k < address.In.Length; k++)
+                {
+                    Node input = Resolve(address.In[k]);
+                    if (IsSlotChoice(input, 0, []))
+                    {
+                        inputs[k] = SlotRead(input, made);
+                        continue;
+                    }
+                    Block from = b.Preds[k];
+                    Node read = _fn.NewNode(Op.Load, VT.I64, from, input);
+                    read.Addr = n.Addr;
+                    from.Nodes.Insert(from.Nodes.Count - 1, read);
+                    inputs[k] = read;
+                }
+                Node merged = _fn.NewNode(Op.Phi, VT.I64, b, inputs);
+                merged.Addr = n.Addr;
+                b.Phis.Add(merged);
+                _replace[n] = merged;
+                n.Dead = true;
+                any = true;
+            }
+        }
+        if (any)
+            foreach (Block b in _fn.Blocks)
+                b.Nodes.RemoveAll(x => x.Dead);
+    }
+
     /// <summary>
     /// Slot reads that later passes made constant (copies of a block, one per way in, with the address each
     /// way brought): the slots' values, as everywhere else.

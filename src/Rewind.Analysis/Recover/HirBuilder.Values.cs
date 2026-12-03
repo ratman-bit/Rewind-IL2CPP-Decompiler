@@ -507,6 +507,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoWholeStructTruncation = Environment.GetEnvironmentVariable("REWIND_NO_WHOLE_STRUCT_TRUNCATION") != null;
+    private static readonly bool NoTiledStructNumbers = Environment.GetEnvironmentVariable("REWIND_NO_TILED_STRUCT_NUMBERS") != null;
     private static readonly bool NoStructNumbers = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_NUMBERS") != null;
 
     /// <summary>
@@ -516,6 +517,15 @@ public sealed partial class HirBuilder
     private HExpr StructAsNumber(HExpr e, TypeSig type)
     {
         if (NoStructNumbers) return e;
+        // A struct of numbers that fill it with no gap (a Vector2Int: two ints) is, as a number, its fields side by side:
+        // the same bits, each field's in its place ("bounds checks of x and y made as one test of the eight bytes").
+        if (!NoTiledStructNumbers && IsPure(e) && _p.Layouts.SizeOf(e.Type!) is { Known: true, Size: > 0 and <= 8 } whole &&
+            whole.Size * 8 <= BitsOf(type) && StructLeaves(e, e.Type!, 0, whole.Size) is { Count: > 0 } leaves &&
+            leaves.Sum(l => l.Size) == whole.Size && leaves.All(l => l.Value.Type is PrimitiveSig { IsValueType: true } || l.Value.Type?.Definition is { IsEnum: true }))
+        {
+            HExpr bits = CombineParts(leaves, whole.Size);
+            return BitsOf(type) == 64 ? bits : new HConv(HConvKind.I4, bits) { Type = type };
+        }
         string problem = $"{e.Type!.DisplayName} used as a number";
         Problem(problem);
         return Site(new HOpaque("struct_bits", e) { Type = type }, problem);

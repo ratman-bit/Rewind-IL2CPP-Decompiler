@@ -382,6 +382,7 @@ public sealed partial class HirBuilder
     private static readonly bool NoAddressTargetTypes = Environment.GetEnvironmentVariable("REWIND_NO_ADDRESS_TARGET_TYPES") != null;
     private static readonly bool NoLongSlotConflicts = Environment.GetEnvironmentVariable("REWIND_NO_LONG_SLOT_CONFLICTS") != null;
     private const string LostRegisterUsed = "a value kept in a callee-saved register is used after a caught exception";
+    private static readonly bool NoLostPhiInputs = Environment.GetEnvironmentVariable("REWIND_NO_LOST_PHI_INPUTS") != null;
     private static readonly bool NoLazyLostRegisters = Environment.GetEnvironmentVariable("REWIND_NO_LAZY_LOST_REGISTERS") != null;
     private static readonly bool NoStructSlots = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_SLOTS") != null;
     private static readonly bool NoBoolConflicts = Environment.GetEnvironmentVariable("REWIND_NO_BOOL_CONFLICTS") != null;
@@ -853,6 +854,16 @@ public sealed partial class HirBuilder
                 {
                     if (input.Op == Op.Phi) _phiRead.Add(input);
                     Release(input);
+                    // A callee-saved register lost to an exception, handed to a merged value that is read: used, as much as
+                    // read directly (PhiCopies gives such a way in no copy, so the merged value would keep what it had).
+                    // (Not where it is the same register merged: the merged variable is the one the protected code wrote,
+                    // which holds what it held when the exception was raised.)
+                    if (!NoLostPhiInputs && _sem.TryGetValue(input, out Sem? given) && given is SLostRegister lost &&
+                        phi.Aux is int merged && merged != lost.Variable)
+                    {
+                        Problem(LostRegisterUsed);
+                        if (lost.Region >= 0 && lost.Variable >= 0) LostRegistersUsed.Add((lost.Region, lost.Variable));
+                    }
                 }
                 foreach (Node read in _phiRead)
                     if (!settled.Contains(read)) work.Enqueue(read);
@@ -2070,6 +2081,8 @@ public sealed partial class HirBuilder
                         if (x is HAddressOf a && Rooted(a.Target, root)) disturbed = true;
                         else if (x is HCall { This: { } receiver } && Rooted(receiver, root)) disturbed = true;
                         else if (taken && x is HCall or HNewObject) disturbed = true;
+                        // (A store left as it was, "__store8(address, value)": it could be into the struct.)
+                        else if (x is HOpaque { Text: var text } && text.StartsWith("store", StringComparison.Ordinal)) disturbed = true;
                     });
                     if (taken && st is HAssign { Target: var through } && RootOf(through) is HDeref) disturbed = true;
                 }

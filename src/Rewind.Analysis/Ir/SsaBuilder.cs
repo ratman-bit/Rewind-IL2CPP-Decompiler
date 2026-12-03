@@ -68,6 +68,8 @@ public sealed class SsaBuilder
         Node phi = _fn.NewNode(Op.Phi, _varTypes[variable], block);
         block.Phis.Add(phi);
         _phiVar[phi] = variable;
+        // (Which variable it merges, for whoever needs it later: see HirBuilder.SettlePhis.)
+        phi.Aux = variable;
         return phi;
     }
 

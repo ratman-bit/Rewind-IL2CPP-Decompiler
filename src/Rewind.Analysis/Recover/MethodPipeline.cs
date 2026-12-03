@@ -5,6 +5,7 @@ using Rewind.Analysis.Passes;
 using Rewind.Analysis.Runtime;
 using Rewind.Analysis.X64;
 using Rewind.Model;
+using Rewind.Runtime;
 
 namespace Rewind.Analysis.Recover;
 
@@ -423,7 +424,7 @@ public sealed class MethodPipeline
         TrimReturns(fn, abi);
         NormalizeResult normalization = _normalizer.Run(fn);
         // (Bits of a register no use looks at: the old contents above a flag set in its low byte, say.)
-        if (DemandedBits.Run(fn)) DeadCode.Run(fn);
+        if (DemandedBits.Run(fn, (call, input) => ArgumentBits(call, input, fn.Regs))) DeadCode.Run(fn);
         CheckShape(fn, "normalizing");
         if (!NoConstantDivisions && ConstantDivisions.Run(fn)) DeadCode.Run(fn);
         if (!NoArgTrim && TrimCallArguments(fn))
@@ -465,7 +466,7 @@ public sealed class MethodPipeline
         }
         _normalizer.Cleanup(fn);
         CheckShape(fn, "stack promotion");
-        if (DemandedBits.Run(fn)) DeadCode.Run(fn);
+        if (DemandedBits.Run(fn, (call, input) => ArgumentBits(call, input, fn.Regs))) DeadCode.Run(fn);
         if (LoopValues.Run(fn, ArgumentBits)) _normalizer.Cleanup(fn);
         CheckShape(fn, "loop values");
         if (!NoClassSplit && ClassMerges.Run(fn, IsClassOrMethodSlot,
@@ -1491,6 +1492,57 @@ public sealed class MethodPipeline
         foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst), true);
         return _methodRecordSlots[address] = unknown ? null : slots;
     }
+
+    private readonly Dictionary<(ulong Target, int Position), ulong?> _argumentBits = [];
+
+    /// <summary>
+    /// The bits of a call's register argument the called code can look at: the widest of what the methods that may
+    /// be called (a body shared by several) take at that position - 8 bits for a bool or a byte, 16 for a char or a
+    /// short, 32 for an int or a float. Null (all of them) for anything else, an unknown signature, an indirect call.
+    /// </summary>
+    private ulong? ArgumentBits(Node call, int input, RegisterModel regs)
+    {
+        if (NoNarrowArguments || call.Aux is not CallInfo { Indirect: false, Intrinsic: null, Target: var address } info ||
+            info.Slots.Count != call.In.Length || info.Slots[input].Kind != ArgSlotKind.IntReg)
+            return null;
+        int position = info.Slots[input].Index;
+        if (_argumentBits.TryGetValue((address, position), out ulong? known)) return known;
+        CallTarget target = _program.Resolve(address);
+        ulong? bits = null;
+        // What the called code itself does with the register says it best (a body shared by methods that take
+        // different things there reads what all of them need).
+        if (target.IsManaged && target.Helper == null && !target.Forwarded && position < regs.IntArgs.Length &&
+            _program.ParameterBits(address, regs.IntArgs[position]) is ulong read && read != 0 && read != ulong.MaxValue)
+            return _argumentBits[(address, position)] = read;
+        if (target.IsManaged && target.Helper == null && !target.Forwarded && target.Methods.Count + target.Insts.Count != 0)
+        {
+            ulong widest = 0;
+            bool all = false;
+            void Consider(MethodAbi abi)
+            {
+                if (!abi.Known) { all = true; return; }
+                foreach (AbiParam p in abi.Params)
+                {
+                    if (p.Position != position) continue;
+                    ulong taken = p.Pass == PassKind.Integer && p.Type is PrimitiveSig { Element: var e } ? e switch
+                    {
+                        Il2CppTypeEnum.Boolean or Il2CppTypeEnum.I1 or Il2CppTypeEnum.U1 => 0xFFUL,
+                        Il2CppTypeEnum.I2 or Il2CppTypeEnum.U2 or Il2CppTypeEnum.Char => 0xFFFFUL,
+                        Il2CppTypeEnum.I4 or Il2CppTypeEnum.U4 => 0xFFFFFFFFUL,
+                        _ => ulong.MaxValue,
+                    } : ulong.MaxValue;
+                    widest |= taken;
+                }
+            }
+            foreach (MethodDef m in target.Methods) Consider(_program.Abi.For(m, [], []));
+            foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst));
+            // (A position no candidate takes is left alone: what the code does with that register is not known here.)
+            if (!all && widest != 0 && widest != ulong.MaxValue) bits = widest;
+        }
+        return _argumentBits[(address, position)] = bits;
+    }
+
+    private static readonly bool NoNarrowArguments = Environment.GetEnvironmentVariable("REWIND_NO_NARROW_ARGUMENTS") != null;
 
     private static readonly bool NoUnwrittenStackArguments = Environment.GetEnvironmentVariable("REWIND_NO_UNWRITTEN_STACK_ARGUMENTS") != null;
 

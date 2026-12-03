@@ -20,9 +20,19 @@ public static class DemandedBits
 {
     private static readonly bool Disabled = Environment.GetEnvironmentVariable("REWIND_NO_DEMANDED_BITS") != null;
 
-    public static bool Run(Function fn)
+    /// <param name="argumentBits">
+    /// For an input of a call: the bits of it the called code can look at (what every method that may be called
+    /// takes in that register: eight bits for a bool or a byte, say), or null for all of them.
+    /// </param>
+    public static bool Run(Function fn, Func<Node, int, ulong?>? argumentBits = null)
     {
-        if (Disabled) return false;
+        if (Disabled || Compute(fn, argumentBits) is not { } demand) return false;
+        return Rewrite(fn, demand);
+    }
+
+    /// <summary>For every value of the function, the bits of it some use can tell apart; null when the analysis does not settle.</summary>
+    public static Dictionary<Node, ulong>? Compute(Function fn, Func<Node, int, ulong?>? argumentBits = null)
+    {
         var demand = new Dictionary<Node, ulong>();
         ulong D(Node n) => demand.TryGetValue(n, out ulong d) ? d : 0;
         static ulong All(Node n) => n.Type.IsInt() ? n.Type.Mask() : ulong.MaxValue;
@@ -43,7 +53,6 @@ public static class DemandedBits
             foreach (Node n in b.Phis) if (!n.Dead) nodes.Add(n);
             foreach (Node n in b.Nodes) if (!n.Dead) nodes.Add(n);
         }
-        bool any = false;
         for (int round = 0; round < 64; round++)
         {
             changed = false;
@@ -112,6 +121,9 @@ public static class DemandedBits
                         changed |= Need(input[0], d >> 32);
                         changed |= Need(input[1], d & 0xFFFFFFFFUL);
                         break;
+                    case Op.Call or Op.TailCall when argumentBits != null:
+                        for (int a = 0; a < input.Length; a++) changed |= Need(input[a], argumentBits(n, a) ?? All(input[a]));
+                        break;
                     default:
                         // Effects, comparisons, conversions to and from floats, everything else: every bit.
                         foreach (Node i in input) changed |= Need(i, All(i));
@@ -119,9 +131,21 @@ public static class DemandedBits
                 }
             }
             if (!changed) break;
-            if (round == 63) return false; // (no fixed point: leave everything as it is)
+            if (round == 63) return null; // (no fixed point: leave everything as it is)
         }
+        return demand;
+    }
 
+    private static bool Rewrite(Function fn, Dictionary<Node, ulong> demand)
+    {
+        ulong D(Node n) => demand.TryGetValue(n, out ulong d) ? d : 0;
+        var nodes = new List<Node>();
+        foreach (Block b in fn.Blocks)
+        {
+            foreach (Node n in b.Phis) if (!n.Dead) nodes.Add(n);
+            foreach (Node n in b.Nodes) if (!n.Dead) nodes.Add(n);
+        }
+        bool any = false;
         // An AND that keeps none of the bits looked at is 0; an OR or XOR with 0 is its other operand.
         var replace = new Dictionary<Node, Node>();
         Node Resolve(Node n)

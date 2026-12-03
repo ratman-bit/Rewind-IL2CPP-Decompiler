@@ -293,6 +293,13 @@ public sealed partial class HirBuilder
     private bool TryEmitCopy(Node toAddress, Node fromAddress, int size, ulong address, bool quiet)
     {
         Place? to = BlockPlace(toAddress, size, null), from = BlockPlace(fromAddress, size, null);
+        // Fields of a struct copied in a run to untyped stack memory (a large struct moved by several copies, the middle
+        // of it by memcpy), or back: the stack memory is that struct, from where its first byte would be - in the next
+        // build (see RefineFrameTypes).
+        if (!NoPartialCopyTypes && to == null && RunOf(from) is { Offset: > 0 } fromRun0 && Eval(toAddress) is SFrame toFrame)
+            VoteCopyType(toFrame.Offset - fromRun0.Offset, fromRun0.Type);
+        else if (!NoPartialCopyTypes && from == null && RunOf(to) is { Offset: > 0 } toRun0 && Eval(fromAddress) is SFrame fromFrame)
+            VoteCopyType(fromFrame.Offset - toRun0.Offset, toRun0.Type);
         // (Untyped stack memory copied to or from a pointer that says what it points at: that struct.)
         if (!NoRawStructCopies && from == null && RawPointer(toAddress) is { Type: PointerSig { ElementType: var pointee } } && CopiesWhole(pointee, size))
             from = BlockPlace(fromAddress, size, pointee);
@@ -369,6 +376,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoRawStructCopies = Environment.GetEnvironmentVariable("REWIND_NO_RAW_STRUCT_COPIES") != null;
+    private static readonly bool NoPartialCopyTypes = Environment.GetEnvironmentVariable("REWIND_NO_PARTIAL_COPY_TYPES") != null;
 
     /// <summary>
     /// The place found for the raw side of a copy: nothing, or the first number read through the pointer - never a

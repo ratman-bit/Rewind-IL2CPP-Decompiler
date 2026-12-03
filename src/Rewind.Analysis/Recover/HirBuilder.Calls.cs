@@ -2504,7 +2504,7 @@ public sealed partial class HirBuilder
             bool before = ReferenceEquals(next, call.Block) || (ReferenceEquals(guard, call.Block) && at < call.Addr);
             if (!before || here.Contains(checkedObject)) continue;
             if (checkedObject.Op == Op.Proj && ReferenceEquals(checkedObject.In[0], call)) continue;
-            if (Peek(checkedObject) is not SVal { Type: { } t }) return null;
+            if (CheckedType(checkedObject) is not { } t) return null;
             if (FitsCall(t, declaring)) here.Add(checkedObject);
         }
         if (here.Count == 1) return Value(here[0]);
@@ -2515,13 +2515,39 @@ public sealed partial class HirBuilder
         // are is looked at once everything is built (worked out ahead, a value not built yet would keep what it
         // was taken for). See SettleUnkeptObjects.
         var self = new HArg(-1) { Type = own };
-        _unkeptThis.Add((self, declaring));
+        _unkeptThis.Add((self, declaring, call.Block));
         return self;
     }
 
     private bool FitsCall(TypeSig? t, TypeSig declaring) => t != null && IsReference(t) && IsAssignable(t, declaring);
 
-    private readonly List<(HArg Self, TypeSig Declaring)> _unkeptThis = [];
+    private readonly List<(HArg Self, TypeSig Declaring, Block? At)> _unkeptThis = [];
+
+    private static readonly bool NoReachingChecks = Environment.GetEnvironmentVariable("REWIND_NO_REACHING_CHECKS") != null;
+
+    /// <summary>The type of an object checked for null: a value's, or a new object's (null where not known).</summary>
+    private TypeSig? CheckedType(Node checkedObject) => Peek(checkedObject) switch
+    {
+        SVal { Type: { } t } => t,
+        SNewObject o when !NoReachingChecks => o.Type,
+        _ => null,
+    };
+
+    /// <summary>Whether there is a way from one block to another (a block reaches itself only round a loop).</summary>
+    private static bool Reaches(Block from, Block to)
+    {
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>();
+        foreach (Block s in from.Succs) work.Push(s);
+        while (work.Count > 0)
+        {
+            Block b = work.Pop();
+            if (ReferenceEquals(b, to)) return true;
+            if (!seen.Add(b)) continue;
+            foreach (Block s in b.Succs) work.Push(s);
+        }
+        return false;
+    }
 
     /// <summary>
     /// Takes back "this" as the object of a call whose object was not kept (see UnkeptObject) where some object
@@ -2530,13 +2556,17 @@ public sealed partial class HirBuilder
     private void SettleUnkeptObjects()
     {
         if (_unkeptThis.Count == 0) return;
-        foreach (var (self, declaring) in _unkeptThis)
+        // (A check whose block is no longer the function's - merged into another since - may be anywhere.)
+        var blocks = new HashSet<Block>(_fn.Blocks);
+        foreach (var (self, declaring, at) in _unkeptThis)
         {
             bool other = false;
-            foreach (var (checkedObject, _, _, _) in _l.Normalization.NullChecks)
+            foreach (var (checkedObject, guard, _, _) in _l.Normalization.NullChecks)
             {
                 if (Peek(checkedObject) is SVal { Type: var t, Expr: var e } && e is HArg { Index: -1 }) continue; // ("this" itself)
-                TypeSig? type = Peek(checkedObject) is SVal { Type: var known } ? known : null;
+                // (Only a check made on a way to the call can be the one that made its own check unnecessary.)
+                if (!NoReachingChecks && at != null && blocks.Contains(guard) && blocks.Contains(at) && !ReferenceEquals(guard, at) && !Reaches(guard, at)) continue;
+                TypeSig? type = CheckedType(checkedObject);
                 if (type == null || FitsCall(type, declaring)) { other = true; break; }
             }
             if (!other) continue;

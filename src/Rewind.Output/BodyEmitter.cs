@@ -1135,7 +1135,7 @@ public sealed class BodyEmitter
 
             // Calls on objects check the receiver for null, as "callvirt" does; a direct "call" is for struct
             // methods, constructors, and "base.Method()".
-            bool direct = m.IsStatic || structReceiver || m.Name == ".ctor" || (m.IsVirtual && !call.Virtual);
+            bool direct = m.IsStatic || structReceiver || m.Name == ".ctor" || (m.IsVirtual && !call.Virtual) || ArrayMethods.OwnerOf(m) != null;
             _il.Emit(direct ? OpCodes.Call : OpCodes.Callvirt, target);
         }
 

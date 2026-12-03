@@ -1856,8 +1856,19 @@ public sealed partial class HirBuilder
     private Place ResolvePlace(Node address, int size)
     {
         AddressParts a = Decompose(address);
-        if (a.Scale < 0) return new PUnknown("address with several index terms");
-        Place place = ResolveParts(a, size);
+        // (An element of a multi-dimensional array has several index terms: they are read from the address.)
+        if (a.Scale < 0 && (NoMdArrays || a.BaseSem is not SVal { Type: ArraySig })) return new PUnknown("address with several index terms");
+        Node? outer = _placeAddress;
+        _placeAddress = address;
+        Place place;
+        try
+        {
+            place = ResolveParts(a, size);
+        }
+        finally
+        {
+            _placeAddress = outer;
+        }
         // A field that the common type of a merged object does not have: the code for two classes was merged
         // because their fields sit at the same offset. Giving the merge back to each way in separates them.
         if (place is PUnknown { Why: var why } && why.StartsWith("no field at offset", StringComparison.Ordinal) && a.Base is { Op: Op.Phi } mergedBase &&
@@ -1983,6 +1994,8 @@ public sealed partial class HirBuilder
             }
             case SRgctx context when a.Index == null && a.Offset >= 0 && a.Offset % _ptr == 0:
                 return new PRgctxItem(context, (int)(a.Offset / _ptr));
+            case SArrayBounds bounds when !NoMdArrays && a.Index == null && a.Offset >= 0 && a.Offset < bounds.Type.Rank * 2 * _ptr:
+                return ArrayBoundPlace(bounds, a.Offset, size);
             case SObjKlass ok:
             {
                 long rel = a.Offset - _p.Klass.VTable;
@@ -2069,6 +2082,8 @@ public sealed partial class HirBuilder
 
         switch (type)
         {
+            case ArraySig md when !NoMdArrays:
+                return MdArrayPlace(a, e, md, size);
             case SzArraySig array:
             {
                 if (a.Index == null && a.Offset == 0) return new PObjKlass(a.Base!);
@@ -2521,6 +2536,8 @@ public sealed partial class HirBuilder
                 return new SParts(parts.Leaves, parts.Size);
             case PArrayLength len:
                 return new SVal(new HArrayLength(len.Array) { Type = _int });
+            case PArrayBounds bounds:
+                return new SArrayBounds(bounds.Array, bounds.Type);
             case PChosenValue chosen:
                 return new SVal(chosen.Value);
             case PObjKlass ok:

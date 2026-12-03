@@ -2815,6 +2815,16 @@ public sealed partial class HirBuilder
                 }
                 return;
             }
+            case HelperKind.GenArrayNew:
+            {
+                // new T[a, b]: the lengths are written to a stack array, whose address is handed over.
+                if (NoMdArrays || a0 == null || a1 == null || EvalKlass(a0) is not ArraySig mdArray || !IsFrameAddress(a1, out int lengthsAt)) break;
+                if (ArrayMethods.For(_m, mdArray, ArrayMethods.Constructor) is not { } made || DimensionValues(call, lengthsAt, mdArray.Rank) is not { } lengths) break;
+                var dimensions = new HExpr[mdArray.Rank];
+                for (int d = 0; d < dimensions.Length; d++) dimensions[d] = LengthArgument(lengths[d]);
+                FinishCall(call, new HNewObject { Constructor = made, DeclaringType = mdArray, Arguments = dimensions, Type = mdArray }, ReturnKind.Integer, mdArray, tail);
+                return;
+            }
             case HelperKind.SzArrayNew:
             {
                 TypeSig? type = a0 != null ? EvalKlass(a0) : null;

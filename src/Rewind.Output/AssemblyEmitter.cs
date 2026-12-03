@@ -1,5 +1,6 @@
 using Mono.Cecil;
 using Mono.Cecil.Cil;
+using Rewind.Analysis.Hir;
 using Rewind.Model;
 using Rewind.Runtime;
 using CecilAttribute = Mono.Cecil.CustomAttribute;
@@ -620,6 +621,13 @@ public sealed class AssemblyEmitter
     /// <summary>References a method, on an instantiated generic declaring type when one is given.</summary>
     public MethodReference ImportMethod(ModuleDefinition module, MethodDef method, TypeSig? declaringType = null)
     {
+        // A method the runtime gives a multi-dimensional array type: named on that type, as "T[,]::Get(int32, int32)".
+        if (ArrayMethods.OwnerOf(method) is { } array)
+        {
+            var made = new MethodReference(method.Name, Import(module, method.ReturnType), Import(module, declaringType as ArraySig ?? array)) { HasThis = true };
+            foreach (ParamDef p in method.Parameters) made.Parameters.Add(new ParameterDefinition(Import(module, p.Type)));
+            return made;
+        }
         MethodDefinition definition = _methods[method];
         if (declaringType is not GenericInstSig)
             return definition.Module == module ? definition : module.ImportReference(definition);

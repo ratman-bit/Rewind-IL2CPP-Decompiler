@@ -159,6 +159,8 @@ public static partial class CopyMatcher
         return new Body { Callees = callees.ToArray(), Instructions = count };
     }
 
+    private static readonly bool NoUnlistedTwins = Environment.GetEnvironmentVariable("REWIND_NO_UNLISTED_TWINS") != null;
+
     public static Result Find(ProgramAnalysis program)
     {
         var result = new Result();
@@ -283,13 +285,33 @@ public static partial class CopyMatcher
                         next[member] = members[0];
 
             var copies = new Dictionary<ulong, ulong[]>();
+            var twins = new Dictionary<UInt128, List<ulong>>();
             foreach (ulong address in unlisted)
             {
                 if (BodyOf(address) is not { } body) continue;
-                if (!classes.TryGetValue(KeyOf(body), out List<ulong>? members)) continue;
+                UInt128 key = KeyOf(body);
+                if (!classes.TryGetValue(key, out List<ulong>? members))
+                {
+                    if (!NoUnlistedTwins)
+                    {
+                        if (!twins.TryGetValue(key, out List<ulong>? alike)) twins[key] = alike = [];
+                        alike.Add(address);
+                    }
+                    continue;
+                }
                 copies[address] = members.ToArray();
                 next[address] = members[0];
             }
+            // Functions no table lists that are equal to each other are one function as well: the pieces the C++
+            // compiler makes functions of inside a method - the "finally" block of a try, written as a lambda -
+            // are copied with the method, so the copy calls a copy of its own, where the method calls the first.
+            // (Named by the lowest address of them.)
+            foreach (List<ulong> alike in twins.Values)
+                if (alike.Count > 1)
+                {
+                    ulong first = alike.Min();
+                    foreach (ulong twin in alike) next[twin] = first;
+                }
 
             bool same = next.Count == identityOf.Count;
             if (same)

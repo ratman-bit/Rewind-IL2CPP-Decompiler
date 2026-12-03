@@ -383,14 +383,26 @@ internal static class LiftLab
         IMachineLifter lifter = program.NewLifter();
         var normalizer = new Rewind.Analysis.Recover.Normalizer(program);
         int shown = 0;
-        foreach (MethodDef method in model.Methods)
+        // (A filter "0x..." is the address of a function: an instantiation's, say.)
+        var targets = new List<(string Name, ulong Address)>();
+        if (filter.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
-            if (method.Address == 0 || !method.FullName.Contains(filter, StringComparison.Ordinal)) continue;
-            Function fn = lifter.Lift(method.Address);
+            ulong at = Convert.ToUInt64(filter[2..], 16);
+            string name = model.MethodsByAddress.TryGetValue(at, out List<MethodDef>? ms) ? ms[0].FullName
+                : model.InstsByAddress.TryGetValue(at, out List<MethodInst>? insts) ? insts[0].ToString() : filter;
+            targets.Add((name, at));
+        }
+        else
+            foreach (MethodDef m in model.Methods)
+                if (m.Address != 0 && m.FullName.Contains(filter, StringComparison.Ordinal))
+                    targets.Add((m.FullName, m.Address));
+        foreach (var (methodName, methodAddress) in targets)
+        {
+            Function fn = lifter.Lift(methodAddress);
             var result = normalizer.Run(fn);
             var frame = Rewind.Analysis.Passes.StackPromotion.Run(fn);
             Rewind.Analysis.Passes.DeadCode.Run(fn);
-            Console.WriteLine($"=== {method.FullName}  (guards {result.GuardsRemoved}, helpers {result.HelpersRemoved}, regions {result.RegionsRemoved}, casts {result.Casts.Count}, frame objects {frame.Count})");
+            Console.WriteLine($"=== {methodName}  (guards {result.GuardsRemoved}, helpers {result.HelpersRemoved}, regions {result.RegionsRemoved}, casts {result.Casts.Count}, frame objects {frame.Count})");
             Console.WriteLine(fn.Dump(n => Annotate(n, model, symbols)));
             if (++shown >= 12) break;
         }

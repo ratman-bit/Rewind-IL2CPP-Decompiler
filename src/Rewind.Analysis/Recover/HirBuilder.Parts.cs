@@ -43,15 +43,40 @@ public sealed partial class HirBuilder
     private bool Leaves(HExpr owner, TypeSig type, int offset, int size, int baseOffset, List<Part> output, int depth = 0)
     {
         if (depth > 8) return false;
+        // A fixed-size buffer: its elements, of which the compiler's struct names only the first.
+        if (!NoFixedBuffers && IsFixedBuffer(type, out FieldSlot element) && !IsStructType(element.Type))
+        {
+            int count = _p.Layouts.Of(type).Size / element.Size;
+            for (int k = 0; k < count; k++)
+            {
+                int at = k * element.Size, start = Math.Max(offset, at), end = Math.Min(offset + size, at + element.Size);
+                if (start >= end) continue;
+                if (start != at || end != at + element.Size) return false;
+                output.Add(new Part(baseOffset + at - offset, element.Size, FixedElementAt(owner, type, element, k)));
+            }
+            return true;
+        }
         foreach (FieldSlot slot in InstanceFields(type))
         {
             int start = Math.Max(offset, slot.Offset), end = Math.Min(offset + size, slot.Offset + slot.Size);
             if (start >= end) continue;
+            // A field laid over a fixed-size buffer (Fusion's "_16" has "fixed int Data[16]" and private ints over
+            // the same bytes): the buffer's elements are those bytes (see FixedBufferAt).
+            if (!NoFixedBuffers && !IsFixedBuffer(slot.Type, out _) && FixedBufferAt(type, slot.Offset, slot.Size) != null) continue;
             var field = new HField { Object = owner, Field = slot.Field, DeclaringType = type, Type = slot.Type };
             bool whole = start == slot.Offset && end == slot.Offset + slot.Size;
             if (IsStructType(slot.Type))
             {
-                if (!Leaves(field, slot.Type, start - slot.Offset, end - start, baseOffset + start - offset, output, depth + 1)) return false;
+                int before = output.Count;
+                if (!Leaves(field, slot.Type, start - slot.Offset, end - start, baseOffset + start - offset, output, depth + 1))
+                {
+                    // A union that lies wholly inside: the member over all of it ("rgba" of a Color32) is the part,
+                    // as it is for an access of just that struct (see FieldPlace).
+                    output.RemoveRange(before, output.Count - before);
+                    if (NoWholeUnions || !whole || _p.Layouts.FieldExactly(slot.Type, 0, slot.Size) is not { } exact || IsStructType(exact.Type)) return false;
+                    output.Add(new Part(baseOffset + slot.Offset - offset, slot.Size,
+                        new HField { Object = field, Field = exact.Field, DeclaringType = slot.Type, Type = exact.Type }));
+                }
             }
             else if (whole) output.Add(new Part(baseOffset + slot.Offset - offset, slot.Size, field));
             else return false;
@@ -64,6 +89,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoInheritedParts = Environment.GetEnvironmentVariable("REWIND_NO_INHERITED_PARTS") != null;
+    private static readonly bool NoWholeUnions = Environment.GetEnvironmentVariable("REWIND_NO_WHOLE_UNION_PARTS") != null;
 
     /// <summary>
     /// The instance fields an object of <paramref name="type"/> has, by offset: a struct's own, a class's own and

@@ -366,11 +366,53 @@ public sealed class MethodPipeline
     private static readonly bool NoClassSplit = Environment.GetEnvironmentVariable("REWIND_NO_CLASS_SPLIT") != null;
     private static readonly bool NoWidenedConstants = Environment.GetEnvironmentVariable("REWIND_NO_WIDENED_CONSTANTS") != null;
 
+    /// <summary>
+    /// A generic definition recovered from the body its instantiations share (with its own type parameters as the
+    /// type arguments), where that body is the fully shared one (see CallingConvention.SharedOf): the way the body
+    /// is called is that of the instantiation it was compiled for - a T handed over as a value or an address, a T
+    /// given back through a pointer after the arguments - while what the parameters are is the definition's own.
+    /// Null for any other body.
+    /// </summary>
+    private MethodAbi? SharedBodyAbi(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs, ulong address)
+    {
+        if (!classArgs.Concat(methodArgs).Any(a => a is GenericParamSig) || !_program.Model.InstsByAddress.TryGetValue(address, out List<MethodInst>? insts)) return null;
+        MethodInst? compiled = insts.FirstOrDefault(i => ReferenceEquals(i.Method, method) &&
+            i.ClassArguments.Concat(i.MethodArguments).Any(a => CallingConvention.SharedOf(a) != SharedKind.None));
+        if (compiled == null) return null;
+        MethodAbi shared = _program.Abi.For(compiled);
+        TypeSig ret = _program.Model.Sigs.Substitute(method.ReturnType, classArgs, methodArgs);
+        TypeSig thisType = classArgs.Length != 0 && method.DeclaringType.GenericParameters.Length != 0
+            ? _program.Model.Sigs.GenericInst(method.DeclaringType, classArgs)
+            : method.DeclaringType.Sig;
+        var open = new MethodAbi
+        {
+            Return = shared.Return,
+            ReturnType = ret,
+            ReturnSize = shared.ReturnSize,
+            ReturnCount = shared.ReturnCount,
+            ReturnIsDouble = shared.ReturnIsDouble,
+            Known = shared.Known,
+        };
+        foreach (AbiParam p in shared.Params)
+            open.Params.Add(p with
+            {
+                Type = p.Role switch
+                {
+                    ParamRole.This => thisType,
+                    ParamRole.Argument => _program.Model.Sigs.Substitute(method.Parameters[p.ArgumentIndex].Type, classArgs, methodArgs),
+                    ParamRole.ReturnBuffer => ret,
+                    _ => p.Type,
+                },
+            });
+        return open;
+    }
+
     public LiftedMethod Lift(MethodDef method, TypeSig[]? classArgs = null, TypeSig[]? methodArgs = null, ulong address = 0)
     {
         classArgs ??= [];
         methodArgs ??= [];
         MethodAbi abi = _program.Abi.For(method, classArgs, methodArgs);
+        if (address != 0 && SharedBodyAbi(method, classArgs, methodArgs, address) is { } shared) abi = shared;
         Function fn = _lifter.Lift(address != 0 ? address : method.Address);
         CheckShape(fn, "lifting");
         // (Only calls raise exceptions - with landing pads as with MSVC's funclets - so what a try statement stores
@@ -488,13 +530,18 @@ public sealed class MethodPipeline
     }
 
     /// <summary>The arguments a method is handed on the stack: where (from the entry stack pointer), and how many bytes of the slot they are.</summary>
+    private static readonly bool NoStackMethodInfo = Environment.GetEnvironmentVariable("REWIND_NO_STACK_METHOD_INFO") != null;
+
     private static Dictionary<int, int>? StackArguments(MethodAbi abi, RegisterModel regs)
     {
         if (!abi.Known) return null;
         Dictionary<int, int>? result = null;
         foreach (AbiParam p in abi.Params)
         {
-            if (p.Role != ParamRole.Argument || !regs.IsStackPosition(p.Position)) continue;
+            // (The method's own MethodInfo* and the pointer a value is given back through count as well: fully
+            // shared code with four arguments or more reads its MethodInfo* from the stack.)
+            if (p.Role is not (ParamRole.Argument or ParamRole.MethodInfo or ParamRole.ReturnBuffer) || !regs.IsStackPosition(p.Position)) continue;
+            if (p.Role != ParamRole.Argument && NoStackMethodInfo) continue;
             int bytes = p.Pass switch
             {
                 PassKind.Indirect => 8,

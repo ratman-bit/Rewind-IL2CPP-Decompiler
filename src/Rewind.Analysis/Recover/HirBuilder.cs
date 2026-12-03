@@ -998,6 +998,7 @@ public sealed partial class HirBuilder
         _building = true;
         foreach (Block b in cfg.ReversePostOrder) ProcessBlock(b);
         _building = false;
+        SettleUnkeptObjects();
         SettleNewObjects();
         SettlePhis();
         RefineFloatPhis();
@@ -1157,6 +1158,7 @@ public sealed partial class HirBuilder
                 {
                     var arg = new HArg(p.ArgumentIndex) { Type = p.Type };
                     if (p.Pass == PassKind.Indirect) sem = new SRef(arg, p.Type!);
+                    else if (p.Pass == PassKind.Shared) sem = new SSharedArg(arg, p.Type!);
                     else if (p.Type is ByRefSig byRef) sem = new SRef(new HDeref(arg) { Type = byRef.ElementType }, byRef.ElementType);
                     else sem = new SVal(arg);
                     break;
@@ -1488,6 +1490,8 @@ public sealed partial class HirBuilder
                 return new HTypeExpr(HTypeOp.Box, boxed, new HLocal(FrameVar(f.Offset + _header, boxed)) { Type = boxed }) { Type = _object };
             case SVTable entry when VirtualPointer(entry) is { } virtualPointer:
                 return virtualPointer;
+            case SIsValueType test when IsValueTypeTest(test) is { } asked:
+                return asked;
             case SLostRegister:
                 Problem(LostRegisterUsed);
                 return new HOpaque("undefined") { Type = TypeForBits(n.Type) };
@@ -1525,6 +1529,20 @@ public sealed partial class HirBuilder
             if (_framePhis.TryGetValue(phi, out int frameAt))
             {
                 _sem[phi] = new SFrame(frameAt);
+                continue;
+            }
+            // The runtime generic context of the method, read again after the runtime was asked to make it (see
+            // CompareSem): the same context either way.
+            if (!NoLazyContexts && SameContextRead(phi) is { } context)
+            {
+                _sem[phi] = context;
+                continue;
+            }
+            // How much room a T takes off the stack, guarded against overflow (see AllocaType): no value of the
+            // program's.
+            if (!NoSharedGenerics && AllocaRounding(phi))
+            {
+                _sem[phi] = SJunk.Instance;
                 continue;
             }
             if (_refPhis.TryGetValue(phi, out Node? bound) && _sem.TryGetValue(bound, out Sem? boundSem))
@@ -2134,6 +2152,12 @@ public sealed partial class HirBuilder
                 {
                     Problem("branch without two successors");
                     Emit(new HThrow(new HOpaque("bad_branch")), term.Addr);
+                    break;
+                }
+                // (A test whose answer is known - the overflow guard of fully shared code, see AllocaType: the way it goes.)
+                if (!NoSharedGenerics && condition is HConst { Value: bool known })
+                {
+                    Emit(new HJump(Edge(known ? 0 : 1)), term.Addr);
                     break;
                 }
                 Emit(new HBranch(condition, Edge(0), Edge(1)), term.Addr);

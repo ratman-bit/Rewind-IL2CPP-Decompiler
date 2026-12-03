@@ -29,7 +29,22 @@ public enum PassKind
     /// in each of Count consecutive floating-point registers; IsDouble tells the members' type.
     /// </summary>
     FloatAggregate,
+    /// <summary>
+    /// A value of a type fully shared code does not know (see <see cref="SharedKind"/>): an integer register (or
+    /// stack slot) holding the value itself when the type turns out to be a reference type, and the address of
+    /// the value when it is a value type.
+    /// </summary>
+    Shared,
 }
+
+/// <summary>
+/// What a type is in fully shared generic code (Unity 2022.2 and later), which IL2CPP compiles once for every
+/// type argument, with placeholder types in their place: Unity.IL2CPP.Metadata.__Il2CppFullySharedGenericType
+/// for a type argument that may be anything, __Il2CppFullySharedGenericStructType for one that is a struct. A
+/// struct whose layout depends on such a type argument ("KeyValuePair&lt;T, int&gt;") is a struct of unknown
+/// size as well.
+/// </summary>
+public enum SharedKind { None, Any, Struct }
 
 /// <summary>
 /// StructInRegisterPair (AArch64): a struct of 9-16 bytes in x0 and x1. FloatAggregate (AArch64): a struct of
@@ -61,6 +76,30 @@ public sealed class MethodAbi
 public abstract class CallingConvention
 {
     public abstract RegisterModel Regs { get; }
+
+    private static readonly bool NoSharedConvention = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_GENERICS") != null;
+
+    /// <summary>
+    /// What a type is in fully shared generic code (see <see cref="SharedKind"/>). A value of either kind is
+    /// handed over by address (Any: only when it is a value type, see <see cref="PassKind.Shared"/>), and given
+    /// back through a pointer the caller passes after the arguments, before the MethodInfo*.
+    /// </summary>
+    public static SharedKind SharedOf(TypeSig type, int depth = 0)
+    {
+        if (NoSharedConvention || depth > 8) return SharedKind.None;
+        if (type is TypeDefSig { Definition: { Namespace: "Unity.IL2CPP.Metadata" } placeholder })
+            return placeholder.Name switch
+            {
+                "__Il2CppFullySharedGenericType" => SharedKind.Any,
+                "__Il2CppFullySharedGenericStructType" => SharedKind.Struct,
+                _ => SharedKind.None,
+            };
+        if (type is GenericInstSig { Definition: { IsValueType: true } } instance)
+            foreach (TypeSig argument in instance.Arguments)
+                if (SharedOf(argument, depth + 1) != SharedKind.None)
+                    return SharedKind.Struct;
+        return SharedKind.None;
+    }
 
     /// <summary>
     /// Calling convention of a method, optionally with generic arguments substituted (pass empty arrays for the
@@ -186,7 +225,9 @@ public sealed class Win64Abi(Il2CppModel model, LayoutCalculator layouts) : Call
         abi.ReturnType = ret;
         int position = 0;
 
+        bool sharedReturn = !ret.IsVoid && SharedOf(ret) != SharedKind.None;
         if (ret.IsVoid) abi.Return = ReturnKind.Void;
+        else if (sharedReturn) abi.Return = ReturnKind.Buffer;
         else
         {
             var (pass, isDouble, size, known) = Classify(ret);
@@ -213,11 +254,18 @@ public sealed class Win64Abi(Il2CppModel model, LayoutCalculator layouts) : Call
         for (int i = 0; i < method.Parameters.Length; i++)
         {
             TypeSig type = model.Sigs.Substitute(method.Parameters[i].Type, classArgs, methodArgs);
+            SharedKind shared = SharedOf(type);
+            if (shared != SharedKind.None)
+            {
+                abi.Params.Add(new AbiParam(ParamRole.Argument, i, type, shared == SharedKind.Any ? PassKind.Shared : PassKind.Indirect, position++, false, 8));
+                continue;
+            }
             var (pass, isDouble, size, known) = Classify(type);
             abi.Known &= known;
             abi.Params.Add(new AbiParam(ParamRole.Argument, i, type, pass, position++, isDouble, size));
         }
 
+        if (sharedReturn) abi.Params.Add(new AbiParam(ParamRole.ReturnBuffer, -1, ret, PassKind.Integer, position++, false, 8));
         abi.Params.Add(new AbiParam(ParamRole.MethodInfo, -1, null, PassKind.Integer, position, false, 8));
         _cache[(method, key)] = abi;
         return abi;
@@ -310,7 +358,9 @@ public sealed class Aapcs64Abi(Il2CppModel model, LayoutCalculator layouts) : Ca
         abi.ReturnType = ret;
         int ngrn = 0, nsrn = 0, nsaa = 0;
 
+        bool sharedReturn = !ret.IsVoid && SharedOf(ret) != SharedKind.None;
         if (ret.IsVoid) abi.Return = ReturnKind.Void;
+        else if (sharedReturn) abi.Return = ReturnKind.Buffer;
         else
         {
             var (kind, isDouble, size, count, known) = Classify(ret);
@@ -365,6 +415,12 @@ public sealed class Aapcs64Abi(Il2CppModel model, LayoutCalculator layouts) : Ca
         for (int i = 0; i < method.Parameters.Length; i++)
         {
             TypeSig type = model.Sigs.Substitute(method.Parameters[i].Type, classArgs, methodArgs);
+            SharedKind shared = SharedOf(type);
+            if (shared != SharedKind.None)
+            {
+                abi.Params.Add(new AbiParam(ParamRole.Argument, i, type, shared == SharedKind.Any ? PassKind.Shared : PassKind.Indirect, IntegerPosition(1), false, 8));
+                continue;
+            }
             var (kind, isDouble, size, count, known) = Classify(type);
             abi.Known &= known;
             switch (kind)
@@ -400,6 +456,7 @@ public sealed class Aapcs64Abi(Il2CppModel model, LayoutCalculator layouts) : Ca
             }
         }
 
+        if (sharedReturn) abi.Params.Add(new AbiParam(ParamRole.ReturnBuffer, -1, ret, PassKind.Integer, IntegerPosition(1), false, 8));
         abi.Params.Add(new AbiParam(ParamRole.MethodInfo, -1, null, PassKind.Integer, IntegerPosition(1), false, 8));
         _cache[(method, key)] = abi;
         return abi;

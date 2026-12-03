@@ -124,7 +124,7 @@ internal static class Program
                               $"specifiedPackCode {row.SpecifiedPackingSizeCode} packIsDefault {row.PackingSizeIsDefault} " +
                               $"sizeIsDefault {row.ClassSizeIsDefault} instanceSize 0x{type.Sizes.InstanceSize:X} nativeSize {type.Sizes.NativeSize}");
             foreach (Rewind.Model.FieldDef f in type.Fields)
-                Console.WriteLine($"    {(f.IsStatic ? "static " : "")}{f.Type.DisplayName} {f.Name} @0x{f.Offset:X}");
+                Console.WriteLine($"    {(f.IsStatic ? "static " : "")}{f.Type.DisplayName} {f.Name} @0x{f.Offset:X} attrs 0x{f.Attrs:X}");
             foreach (Rewind.Model.MethodDef m in type.Methods) Console.WriteLine($"    method {m.Name} flags 0x{m.Flags:X} impl 0x{m.ImplFlags:X} @0x{m.Address:X}");
         }
         return 0;

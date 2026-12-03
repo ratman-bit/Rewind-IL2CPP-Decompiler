@@ -267,6 +267,10 @@ public sealed class IrBuilder(Function fn)
                 return Not(Trunc(a.In[0], to));
             case Op.Shl when a.In[1].IsConst && (int)a.In[1].UImm < to.Bits():
                 return Shift(Op.Shl, Trunc(a.In[0], to), a.In[1]);
+            // Shifted up past all the bits kept: none of them is left. (A 128-bit shift - "shrd" - takes the
+            // bits it moves in from the next word up this way, and its low byte is all from the word below.)
+            case Op.Shl when !NoShiftedOut && a.In[1].IsConst && a.In[1].UImm >= (ulong)to.Bits() && a.In[1].UImm < (ulong)a.Type.Bits():
+                return Const(to, 0);
             case Op.Select:
                 return Select(a.In[0], Trunc(a.In[1], to), Trunc(a.In[2], to));
             // High half of a 64-bit value built from two 32-bit halves.
@@ -304,6 +308,7 @@ public sealed class IrBuilder(Function fn)
 
     internal static readonly bool NoSumHalves = Environment.GetEnvironmentVariable("REWIND_NO_SUM_HALVES") != null;
     private static readonly bool NoBottomMasks = Environment.GetEnvironmentVariable("REWIND_NO_BOTTOM_MASKS") != null;
+    private static readonly bool NoShiftedOut = Environment.GetEnvironmentVariable("REWIND_NO_SHIFTED_OUT") != null;
 
     /// <summary>
     /// Is "low" the bottom 32 bits of the 64-bit "whole"? Narrowing moves inside sums and the like when it is

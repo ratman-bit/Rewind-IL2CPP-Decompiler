@@ -277,6 +277,47 @@ public sealed class ProgramAnalysis
     /// write the same, which puts them side by side among the methods compared; where the list was cut short
     /// just there, another may have been left out, and the function is left alone.
     /// </summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Address, int Register), bool?> _readsRegister = new();
+
+    /// <summary>
+    /// Whether the function at an address reads an argument register (a register variable of the machine's
+    /// <see cref="RegisterModel"/>) before writing it - handing it on to another function counts as reading it.
+    /// False only where its code shows that it does not; null where the code could not be lifted. (Lifted once a
+    /// function, on whichever thread asks first; the answer is the same for every thread.)
+    /// </summary>
+    public bool? ReadsRegister(ulong address, int register) => _readsRegister.GetOrAdd((address, register), key =>
+    {
+        try
+        {
+            Function fn = NewLifter().Lift(key.Address);
+            if (fn.Blocks.Count == 0) return null;
+            Passes.DeadCode.Run(fn);
+            if (!fn.Params.TryGetValue(key.Register, out Node? value)) return false;
+            // (A register a function leaves as it was - a void method returns with its object still in x0 - is
+            // not read: what reaches a return, directly or through merges, is only handed back.)
+            Dictionary<Node, List<Node>> uses = Passes.DeadCode.Uses(fn);
+            var seen = new HashSet<Node>();
+            var pending = new Stack<Node>();
+            pending.Push(value);
+            while (pending.Count > 0)
+            {
+                Node at = pending.Pop();
+                if (!seen.Add(at) || !uses.TryGetValue(at, out List<Node>? users)) continue;
+                foreach (Node user in users)
+                {
+                    if (user.Op == Op.Return) continue;
+                    if (user.Op == Op.Phi) { pending.Push(user); continue; }
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    });
+
     public CallTarget? CopyByRecovery(ulong address)
     {
         if (_recoveredCopies.TryGetValue(address, out CallTarget? known)) return known;

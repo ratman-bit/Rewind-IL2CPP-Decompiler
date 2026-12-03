@@ -36,6 +36,15 @@ public static class RecoveryStats
     }
 
     private static long _notKept;
+    private static long _waits, _waitTicks, _impatient;
+
+    /// <summary>A thread waited for another to make something (RecoveryCache.Begin); <paramref name="gaveUp"/>: it made it itself in the end.</summary>
+    public static void Waited(long ticks, bool gaveUp)
+    {
+        Interlocked.Increment(ref _waits);
+        Interlocked.Add(ref _waitTicks, ticks);
+        if (gaveUp) Interlocked.Increment(ref _impatient);
+    }
 
     /// <summary>Something was made where it could not be kept for others (see InlineFolding.Keep): counted, on or off.</summary>
     public static void NotKept() => Interlocked.Increment(ref _notKept);
@@ -46,6 +55,7 @@ public static class RecoveryStats
         for (int k = 0; k < (int)Kind.Count; k++)
             parts.Add($"{(Kind)k} {Calls[k]} ({Inner[k]} inside another) {Ticks[k] / (double)Stopwatch.Frequency:F1} s");
         parts.Add($"made but not kept {_notKept}");
+        parts.Add($"waited for another thread {_waits} times, {_waitTicks / (double)Stopwatch.Frequency:F1} s, {_impatient} made anyway");
         return string.Join("; ", parts);
     }
 }

@@ -133,6 +133,7 @@ public sealed class LayoutCalculator
             end = Math.Max(end, offset + size);
         }
         if (def.PackingSize > 0) align = Math.Min(align, def.PackingSize);
+        if (Packed(def)) align = PackedAlign(def, []);
 
         int recorded = (int)def.Sizes.InstanceSize - bias;
         var layout = new TypeLayout { Fields = slots.ToArray(), Align = def.IsValueType ? align : Math.Max(align, _ptr), Known = known };
@@ -223,6 +224,44 @@ public sealed class LayoutCalculator
     /// </summary>
     public TypeLayout Recompute(TypeDef def) => Compute(def, []);
 
+    private static readonly bool NoPackedExplicit = Environment.GetEnvironmentVariable("REWIND_NO_PACKED_EXPLICIT") != null;
+
+    /// <summary>
+    /// A struct laid out by hand - explicit layout, with a packing given (as one is with a size: "[StructLayout(
+    /// LayoutKind.Explicit, Size = 4)]"). IL2CPP writes its fields packed: only those that need eight bytes'
+    /// alignment (a long, a double, a pointer) give the struct theirs, the others none. A class with "bool b;
+    /// PlayerRef p" has p at the byte after b, and an array of "(PlayerRef, bool)" takes five bytes an element.
+    /// (Seen in the offsets IL2CPP records for the classes that hold such structs, and in how generated code steps
+    /// through arrays of them.)
+    /// </summary>
+    private static bool Packed(TypeDef def) =>
+        !NoPackedExplicit && def.IsValueType && (def.Flags & TypeDef.LayoutMask) == TypeDef.ExplicitLayout && !def.PackingSizeIsDefault && def.PackingSize == 0;
+
+    /// <summary>The alignment of a packed struct (see Packed): that of its fields that need eight bytes' alignment or more, else 1.</summary>
+    private int PackedAlign(TypeDef def, TypeSig[] typeArgs)
+    {
+        int align = 1;
+        foreach (FieldDef f in def.Fields)
+        {
+            if (f.IsStatic) continue;
+            TypeSig type = typeArgs.Length != 0 ? _model.Sigs.Substitute(f.Type, typeArgs, []) : f.Type;
+            int natural = NaturalAlign(type);
+            if (natural >= 8) align = Math.Max(align, natural);
+        }
+        return align;
+    }
+
+    /// <summary>The alignment of a type were it not packed (see Packed): that of the widest of its fields.</summary>
+    private int NaturalAlign(TypeSig type)
+    {
+        if (type.Definition is not { IsValueType: true, IsEnum: false } def || !Packed(def)) return SizeOf(type).Align;
+        int align = 1;
+        foreach (FieldDef f in def.Fields)
+            if (!f.IsStatic)
+                align = Math.Max(align, NaturalAlign(f.Type));
+        return align;
+    }
+
     /// <summary>An instantiated generic type: lay the fields out the way the C++ compiler would.</summary>
     private TypeLayout Compute(TypeDef def, TypeSig[] typeArgs)
     {
@@ -230,6 +269,10 @@ public sealed class LayoutCalculator
         bool explicitLayout = (def.Flags & TypeDef.LayoutMask) == TypeDef.ExplicitLayout;
         int bias = isValue ? _header : 0;
         int pack = def.PackingSize;
+        // An instance of a generic struct whose fields are laid out in order (Nullable<T>, KeyValuePair<K, V>)
+        // gives a packed struct (see Packed) its own alignment back; one laid out as the runtime likes
+        // (ValueTuple) does not.
+        bool natural = !NoPackedExplicit && typeArgs.Length != 0 && (def.Flags & TypeDef.LayoutMask) != 0;
 
         int offset, align;
         if (isValue)
@@ -253,6 +296,7 @@ public sealed class LayoutCalculator
             TypeSig type = _model.Sigs.Substitute(f.Type, typeArgs, []);
             var (size, fieldAlign, fieldKnown) = SizeOf(type);
             known &= fieldKnown;
+            if (natural) fieldAlign = Math.Max(fieldAlign, NaturalAlign(type));
             if (pack > 0) fieldAlign = Math.Min(fieldAlign, pack);
 
             int at;
@@ -270,6 +314,7 @@ public sealed class LayoutCalculator
             end = Math.Max(end, at + size);
         }
 
+        if (Packed(def)) align = PackedAlign(def, typeArgs);
         int total = AlignUp(end, align);
         if (isValue && total == 0) total = 1; // an empty C++ struct still occupies a byte
         return new TypeLayout

@@ -758,6 +758,11 @@ public sealed partial class HirBuilder
             return;
         }
         CallTarget target = _p.Resolve(info.Target);
+        // A function that only returns, handed a field record (fully shared code): a check of the field's size that
+        // the runtime makes in debug builds only. It does nothing; the empty methods that share its code are none
+        // of them what is called.
+        if (!NoSharedGenerics && !tail && _p.Code.Get(info.Target) is { Instructions: 1 } && IntAt(call, 0) is { } first && FieldRecordShaped(first) &&
+            Peek(first) is SClassField) return;
         if (!target.IsManaged && target.Helper == null && InvokerShape(info.Target) is { } invoker)
         {
             EmitHelperCall(call, invoker, tail);
@@ -1807,14 +1812,50 @@ public sealed partial class HirBuilder
                         // arguments, called with no object - the string is what it returns.
                         if (StringConstructorOf(method) is { } made) stringConstructor = made;
                         // An instance method handed zero for its object: the code it shares never reads the
-                        // object, and the C++ compiler, seeing that, did not keep which one it was. "null" here
-                        // would throw where the program does not; what it was called on is not known.
+                        // object (its code shows that), and the C++ compiler, seeing that, did not keep which one
+                        // it was. "null" here would throw where the program does not; what it was called on is told
+                        // by the null check before the call, where there was one (see UnkeptObject).
+                        else if (!NoUnkeptObjects && ObjectUnread(call, position) && UnkeptObject(call, method) is { } kept)
+                        {
+                            thisExpr = kept;
+                            break;
+                        }
                         else Problem(UnkeptReceiver);
                         thisExpr = new HConst(null, p.Type);
                     }
                     else
                     {
                         thisExpr = Value(node);
+                        // An object the method cannot be called on: a number (the register still holds what the
+                        // last call gave, or a variable merged from such), or an object of a class that has
+                        // nothing to do with the method's. Where the method's code never reads its object, the
+                        // compiler did not set one - as above. Otherwise what the object is was not recovered.
+                        // (A call's result of a type that is a number is such always; a variable typed as a number
+                        // may be one whose type was not found, holding the object, and is looked at only where it
+                        // could not be written so.)
+                        bool callResult = node.Op == Op.Proj && node.In[0].Op == Op.Call;
+                        if (!NoUnkeptObjects && IsReference(p.Type) && thisExpr.Type is { } given &&
+                            (callResult ? given is PrimitiveSig { IsValueType: true } : CannotTake(given, p.Type)))
+                        {
+                            // (The call that gave the number is made all the same, where it was: written out in
+                            // place of the object, it would otherwise not be made at all.)
+                            if (callResult && thisExpr is HCall) Emit(new HEval(thisExpr), node.In[0].Addr);
+                            if (ObjectUnread(call, position))
+                            {
+                                if (UnkeptObject(call, method) is { } kept) thisExpr = kept;
+                                else
+                                {
+                                    Problem(UnkeptReceiver);
+                                    thisExpr = new HConst(null, p.Type);
+                                }
+                            }
+                            else
+                            {
+                                Problem(ReceiverOfOtherType);
+                                thisExpr = Site(new HOpaque("receiver", thisExpr) { Type = p.Type }, ReceiverOfOtherType);
+                            }
+                            break;
+                        }
                         // A struct wrapping the object (see IsReferenceWrapper): the receiver is the object.
                         if (thisExpr.Type is { } held && IsReferenceWrapper(held)) thisExpr = Coerce(thisExpr, p.Type);
                         if (Eval(node) is SNewObject) { }
@@ -2291,6 +2332,106 @@ public sealed partial class HirBuilder
     private static readonly bool NoNullReceivers = Environment.GetEnvironmentVariable("REWIND_NO_NULL_RECEIVERS") != null;
     internal const string UnkeptReceiver = "an instance method called on an object the code did not keep";
 
+    private static readonly bool NoUnkeptObjects = Environment.GetEnvironmentVariable("REWIND_NO_UNKEPT_OBJECTS") != null;
+
+    internal const string ReceiverOfOtherType = "an instance method called on an object of a type it cannot be called on";
+
+    /// <summary>
+    /// Whether the function a call goes to provably never reads the register its object comes in (its code shows
+    /// that): then which object it is called on makes no difference but for null. False where that is not shown -
+    /// a call through a pointer, code that could not be looked at, code that reads it.
+    /// </summary>
+    private bool ObjectUnread(Node call, int position)
+    {
+        if (call.Aux is not CallInfo { Indirect: false, Intrinsic: null } info || _fn.Regs.IsStackPosition(position)) return false;
+        int register = _fn.Regs.IntRegisterOf(position);
+        if (register < 0) return false;
+        return _p.ReadsRegister(info.Target, _fn.Regs.IntArgs[register]) == false;
+    }
+
+    /// <summary>
+    /// Whether a value of a type cannot be the object of a method of a class: a number, or an object of a class
+    /// that is neither the method's nor one of its bases or subclasses (interfaces, object and type parameters
+    /// may be anything).
+    /// </summary>
+    private bool CannotTake(TypeSig given, TypeSig wanted)
+    {
+        if (given is PrimitiveSig { IsValueType: true }) return true;
+        if (given is GenericParamSig || wanted is GenericParamSig || !IsReference(given) || !IsReference(wanted)) return false;
+        if (given.Definition is not { IsInterface: false } a || wanted.Definition is not { IsInterface: false } b) return false;
+        if (a.BaseType == null || b.BaseType == null) return false; // (object itself)
+        return !IsAssignable(given, wanted) && !IsAssignable(wanted, given);
+    }
+
+    /// <summary>
+    /// The object of an instance call whose object the C++ compiler did not keep (the method never reads it).
+    /// IL2CPP checks the object of every instance call for null right before the call - every object but "this",
+    /// which cannot be null. So: the object whose check was the one taken out where the call is, when there is
+    /// exactly one that can take the call; "this", when the method is an instance method of a class the call
+    /// can be made on and no object of such a class was checked anywhere in the method. Otherwise none. (What
+    /// the method does is the same whichever object it is given; only a null one would throw.)
+    /// </summary>
+    private HExpr? UnkeptObject(Node call, MethodDef method)
+    {
+        TypeSig? declaring = method.DeclaringType.Sig;
+        if (declaring == null) return null;
+        // The checks taken out where the call is: their objects come before it, and what they are is known now.
+        // (One whose type is not known may be the one the call was made on: then which it was is not known.)
+        // (Only checks made before the call: in the block that leads to it, or earlier in its own block. A check
+        // after the call - of what it gave, or of something used later - is no check of the call's object.)
+        var here = new List<Node>();
+        foreach (var (checkedObject, guard, next, at) in _l.Normalization.NullChecks)
+        {
+            bool before = ReferenceEquals(next, call.Block) || (ReferenceEquals(guard, call.Block) && at < call.Addr);
+            if (!before || here.Contains(checkedObject)) continue;
+            if (checkedObject.Op == Op.Proj && ReferenceEquals(checkedObject.In[0], call)) continue;
+            if (Peek(checkedObject) is not SVal { Type: { } t }) return null;
+            if (FitsCall(t, declaring)) here.Add(checkedObject);
+        }
+        if (here.Count == 1) return Value(here[0]);
+        if (here.Count > 1 || _method.IsStatic || _method.DeclaringType.IsValueType) return null;
+        TypeSig own = _method.DeclaringType.Sig;
+        if (!FitsCall(own, declaring)) return null;
+        // "this" - unless an object of a class the call can be made on is checked somewhere: what the other checks
+        // are is looked at once everything is built (worked out ahead, a value not built yet would keep what it
+        // was taken for). See SettleUnkeptObjects.
+        var self = new HArg(-1) { Type = own };
+        _unkeptThis.Add((self, declaring));
+        return self;
+    }
+
+    private bool FitsCall(TypeSig? t, TypeSig declaring) => t != null && IsReference(t) && IsAssignable(t, declaring);
+
+    private readonly List<(HArg Self, TypeSig Declaring)> _unkeptThis = [];
+
+    /// <summary>
+    /// Takes back "this" as the object of a call whose object was not kept (see UnkeptObject) where some object
+    /// that call could have been made on was checked for null in the method: it may have been that one.
+    /// </summary>
+    private void SettleUnkeptObjects()
+    {
+        if (_unkeptThis.Count == 0) return;
+        foreach (var (self, declaring) in _unkeptThis)
+        {
+            bool other = false;
+            foreach (var (checkedObject, _, _, _) in _l.Normalization.NullChecks)
+            {
+                if (Peek(checkedObject) is SVal { Type: var t, Expr: var e } && e is HArg { Index: -1 }) continue; // ("this" itself)
+                TypeSig? type = Peek(checkedObject) is SVal { Type: var known } ? known : null;
+                if (type == null || FitsCall(type, declaring)) { other = true; break; }
+            }
+            if (!other) continue;
+            foreach (HBlock block in _h.Blocks)
+                foreach (HStmt s in block.Statements)
+                    EnumeratorLoops.Rewrite(s, e =>
+                    {
+                        if (e is HCall { This: HArg found } call && ReferenceEquals(found, self)) call.This = new HConst(null, declaring);
+                        return null;
+                    });
+            Problem(UnkeptReceiver);
+        }
+    }
+
     /// <summary>The string constructor a "CreateString" method of System.String stands for: the one that takes the same arguments.</summary>
     private MethodDef? StringConstructorOf(MethodDef method)
     {
@@ -2663,13 +2804,34 @@ public sealed partial class HirBuilder
                 FinishCall(call, new HCall { Method = getType, Arguments = arguments.ToArray(), Type = getType.ReturnType }, ReturnKind.Integer, getType.ReturnType, tail);
                 return;
             }
+            case HelperKind.GetInstanceFieldDataPointer when !NoSharedGenerics:
+            {
+                // Where a field of an object is, asked of the runtime (fully shared code, see HirBuilder.Shared).
+                if (a0 == null || a1 == null || SharedField(a0, a1) is not { } field) break;
+                if (result != null) _sem[result] = new SRef(field, field.Type!);
+                if (tail) break;
+                return;
+            }
+            case HelperKind.WriteInstanceFieldData when !NoSharedGenerics:
+            {
+                // (object, field, address of the value, size), or - the template made for one type of value, as
+                // AArch64 builds call it - (object, field, value): the field set to the value.
+                if (a0 == null || a1 == null || a2 == null || SharedField(a0, a1) is not { } field) break;
+                HExpr? value = Peek(a2) is SRef or SAlloca ? SharedLocation(a2, field.Type!) ?? LocationOf(a2, field.Type) : ValueFor(a2, field.Type!);
+                if (value == null || (tail && _abi.Return != ReturnKind.Void)) break;
+                Emit(new HAssign(field, value), call.Addr);
+                if (tail) Emit(new HReturn(null), call.Addr);
+                return;
+            }
             case HelperKind.Memcpy or HelperKind.Memset:
             {
                 // A struct returned through a buffer, filled last by a copy the compiler jumps to: what is
                 // returned is the buffer.
                 bool buffer = _abi.Return == ReturnKind.Buffer && _returnBuffer != null;
                 if (tail && _abi.Return != ReturnKind.Void && !buffer) break;
-                if (!TryEmitBlockOp(call)) break;
+                // (Of sizeof(T) bytes in fully shared code: see HirBuilder.Shared.)
+                bool shared = !NoSharedGenerics && a0 != null && a2 != null && TryEmitSharedBlockOp(helper.Kind, a0, a1, a2, call.Addr);
+                if (!shared && !TryEmitBlockOp(call)) break;
                 if (result != null && a0 != null) _sem[result] = Eval(a0); // both return the destination
                 if (tail) Emit(new HReturn(buffer ? new HLocal(_returnBuffer!) { Type = _returnBuffer!.Type } : null), call.Addr);
                 return;

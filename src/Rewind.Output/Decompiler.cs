@@ -212,7 +212,7 @@ public static class Decompiler
     /// definition only ever used with value types still has that one, and what it does with its type
     /// parameters (typeof(T) and the like) reads back the same way. The reference-type body comes first.
     /// </summary>
-    private static MethodInst? SharedBody(Il2CppModel model, ProgramAnalysis program, MethodDef method)
+    public static MethodInst? SharedBody(Il2CppModel model, ProgramAnalysis program, MethodDef method)
     {
         static bool IsObject(TypeSig t) => t is PrimitiveSig { Element: Rewind.Runtime.Il2CppTypeEnum.Object };
         static bool IsFullyShared(TypeSig t) => t is TypeDefSig { Definition: { Namespace: "Unity.IL2CPP.Metadata" } d }

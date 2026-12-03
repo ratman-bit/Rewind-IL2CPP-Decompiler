@@ -29,7 +29,22 @@ public enum PassKind
     /// in each of Count consecutive floating-point registers; IsDouble tells the members' type.
     /// </summary>
     FloatAggregate,
+    /// <summary>
+    /// A value of a type fully shared code does not know (see <see cref="SharedKind"/>): an integer register (or
+    /// stack slot) holding the value itself when the type turns out to be a reference type, and the address of
+    /// the value when it is a value type.
+    /// </summary>
+    Shared,
 }
+
+/// <summary>
+/// What a type is in fully shared generic code (Unity 2022.2 and later), which IL2CPP compiles once for every
+/// type argument, with placeholder types in their place: Unity.IL2CPP.Metadata.__Il2CppFullySharedGenericType
+/// for a type argument that may be anything, __Il2CppFullySharedGenericStructType for one that is a struct. A
+/// struct whose layout depends on such a type argument ("KeyValuePair&lt;T, int&gt;") is a struct of unknown
+/// size as well.
+/// </summary>
+public enum SharedKind { None, Any, Struct }
 
 /// <summary>
 /// StructInRegisterPair (AArch64): a struct of 9-16 bytes in x0 and x1. FloatAggregate (AArch64): a struct of
@@ -62,13 +77,99 @@ public abstract class CallingConvention
 {
     public abstract RegisterModel Regs { get; }
 
+    private static readonly bool NoSharedConvention = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_GENERICS") != null;
+
+    /// <summary>
+    /// What a type is in fully shared generic code (see <see cref="SharedKind"/>). A value of either kind is
+    /// handed over by address (Any: only when it is a value type, see <see cref="PassKind.Shared"/>), and given
+    /// back through a pointer the caller passes after the arguments, before the MethodInfo*.
+    /// </summary>
+    public static SharedKind SharedOf(TypeSig type, int depth = 0)
+    {
+        if (NoSharedConvention || depth > 8) return SharedKind.None;
+        if (type is TypeDefSig { Definition: { Namespace: "Unity.IL2CPP.Metadata" } placeholder })
+            return placeholder.Name switch
+            {
+                "__Il2CppFullySharedGenericType" => SharedKind.Any,
+                "__Il2CppFullySharedGenericStructType" => SharedKind.Struct,
+                _ => SharedKind.None,
+            };
+        if (type is GenericInstSig { Definition: { IsValueType: true } } instance)
+            foreach (TypeSig argument in instance.Arguments)
+                if (SharedOf(argument, depth + 1) != SharedKind.None)
+                    return SharedKind.Struct;
+        return SharedKind.None;
+    }
+
     /// <summary>
     /// Calling convention of a method, optionally with generic arguments substituted (pass empty arrays for the
     /// open definition).
     /// </summary>
-    public abstract MethodAbi For(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs);
+    public MethodAbi For(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
+    {
+        if (classArgs.Length == 0 && methodArgs.Length == 0)
+        {
+            if (!_plain.TryGetValue(method, out MethodAbi? plain)) _plain[method] = plain = Compute(method, classArgs, methodArgs);
+            return plain;
+        }
+        if (_instantiated.TryGetValue(new Instantiation(method, classArgs, methodArgs), out MethodAbi? known)) return known;
+        known = Compute(method, classArgs, methodArgs);
+        // (Copies of the arrays: the key must not change with whatever the caller does with its own later.)
+        _instantiated[new Instantiation(method, (TypeSig[])classArgs.Clone(), (TypeSig[])methodArgs.Clone())] = known;
+        return known;
+    }
 
-    public MethodAbi For(MethodInst inst) => For(inst.Method, inst.ClassArguments, inst.MethodArguments);
+    public MethodAbi For(MethodInst inst)
+    {
+        if (!_insts.TryGetValue(inst, out MethodAbi? known)) _insts[inst] = known = For(inst.Method, inst.ClassArguments, inst.MethodArguments);
+        return known;
+    }
+
+    /// <summary>
+    /// The convention as <see cref="For(MethodDef, TypeSig[], TypeSig[])"/> gives it, kept by the method and the
+    /// names of the type arguments: what was given once for them is given every time after.
+    /// </summary>
+    protected abstract MethodAbi Compute(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs);
+
+    // What Compute gave, found again by the very objects it was asked with - the method, each type argument, the
+    // instantiation - instead of by a text made of the type arguments' names. That text was made at every call of
+    // every method a call site may be to (every instantiation that shares the code), only to find what was there
+    // already. Each entry holds the object Compute gave for those objects, which is what it gives again for them
+    // (the same objects have the same names), so what For gives is the same object as before.
+    private readonly Dictionary<MethodDef, MethodAbi> _plain = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<MethodInst, MethodAbi> _insts = new(ReferenceEqualityComparer.Instance);
+    private readonly Dictionary<Instantiation, MethodAbi> _instantiated = [];
+
+    /// <summary>A method with its type arguments, equal to another with the same method and the same type argument objects.</summary>
+    private readonly struct Instantiation(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs) : IEquatable<Instantiation>
+    {
+        private readonly MethodDef _method = method;
+        private readonly TypeSig[] _classArgs = classArgs, _methodArgs = methodArgs;
+
+        public bool Equals(Instantiation other) =>
+            ReferenceEquals(_method, other._method) && Same(_classArgs, other._classArgs) && Same(_methodArgs, other._methodArgs);
+
+        private static bool Same(TypeSig[] a, TypeSig[] b)
+        {
+            if (a.Length != b.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+                if (!ReferenceEquals(a[i], b[i]))
+                    return false;
+            return true;
+        }
+
+        public override bool Equals(object? obj) => obj is Instantiation other && Equals(other);
+
+        public override int GetHashCode()
+        {
+            var hash = new HashCode();
+            hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(_method));
+            hash.Add(_classArgs.Length);
+            foreach (TypeSig a in _classArgs) hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(a));
+            foreach (TypeSig a in _methodArgs) hash.Add(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(a));
+            return hash.ToHashCode();
+        }
+    }
 
     /// <summary>The convention for code of this image's machine.</summary>
     public static CallingConvention Of(Il2CppModel model, LayoutCalculator layouts) =>
@@ -112,11 +213,7 @@ public sealed class Win64Abi(Il2CppModel model, LayoutCalculator layouts) : Call
         return IsRegisterSized(size) ? (PassKind.Integer, false, size, known) : (PassKind.Indirect, false, size, known);
     }
 
-    /// <summary>
-    /// Calling convention of a method, optionally with generic arguments substituted (pass empty arrays for the
-    /// open definition).
-    /// </summary>
-    public override MethodAbi For(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
+    protected override MethodAbi Compute(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
     {
         string key = classArgs.Length == 0 && methodArgs.Length == 0
             ? ""
@@ -128,7 +225,9 @@ public sealed class Win64Abi(Il2CppModel model, LayoutCalculator layouts) : Call
         abi.ReturnType = ret;
         int position = 0;
 
+        bool sharedReturn = !ret.IsVoid && SharedOf(ret) != SharedKind.None;
         if (ret.IsVoid) abi.Return = ReturnKind.Void;
+        else if (sharedReturn) abi.Return = ReturnKind.Buffer;
         else
         {
             var (pass, isDouble, size, known) = Classify(ret);
@@ -155,11 +254,18 @@ public sealed class Win64Abi(Il2CppModel model, LayoutCalculator layouts) : Call
         for (int i = 0; i < method.Parameters.Length; i++)
         {
             TypeSig type = model.Sigs.Substitute(method.Parameters[i].Type, classArgs, methodArgs);
+            SharedKind shared = SharedOf(type);
+            if (shared != SharedKind.None)
+            {
+                abi.Params.Add(new AbiParam(ParamRole.Argument, i, type, shared == SharedKind.Any ? PassKind.Shared : PassKind.Indirect, position++, false, 8));
+                continue;
+            }
             var (pass, isDouble, size, known) = Classify(type);
             abi.Known &= known;
             abi.Params.Add(new AbiParam(ParamRole.Argument, i, type, pass, position++, isDouble, size));
         }
 
+        if (sharedReturn) abi.Params.Add(new AbiParam(ParamRole.ReturnBuffer, -1, ret, PassKind.Integer, position++, false, 8));
         abi.Params.Add(new AbiParam(ParamRole.MethodInfo, -1, null, PassKind.Integer, position, false, 8));
         _cache[(method, key)] = abi;
         return abi;
@@ -240,7 +346,7 @@ public sealed class Aapcs64Abi(Il2CppModel model, LayoutCalculator layouts) : Ca
         return (count, isDouble.Value);
     }
 
-    public override MethodAbi For(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
+    protected override MethodAbi Compute(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs)
     {
         string key = classArgs.Length == 0 && methodArgs.Length == 0
             ? ""
@@ -252,7 +358,9 @@ public sealed class Aapcs64Abi(Il2CppModel model, LayoutCalculator layouts) : Ca
         abi.ReturnType = ret;
         int ngrn = 0, nsrn = 0, nsaa = 0;
 
+        bool sharedReturn = !ret.IsVoid && SharedOf(ret) != SharedKind.None;
         if (ret.IsVoid) abi.Return = ReturnKind.Void;
+        else if (sharedReturn) abi.Return = ReturnKind.Buffer;
         else
         {
             var (kind, isDouble, size, count, known) = Classify(ret);
@@ -307,6 +415,12 @@ public sealed class Aapcs64Abi(Il2CppModel model, LayoutCalculator layouts) : Ca
         for (int i = 0; i < method.Parameters.Length; i++)
         {
             TypeSig type = model.Sigs.Substitute(method.Parameters[i].Type, classArgs, methodArgs);
+            SharedKind shared = SharedOf(type);
+            if (shared != SharedKind.None)
+            {
+                abi.Params.Add(new AbiParam(ParamRole.Argument, i, type, shared == SharedKind.Any ? PassKind.Shared : PassKind.Indirect, IntegerPosition(1), false, 8));
+                continue;
+            }
             var (kind, isDouble, size, count, known) = Classify(type);
             abi.Known &= known;
             switch (kind)
@@ -342,6 +456,7 @@ public sealed class Aapcs64Abi(Il2CppModel model, LayoutCalculator layouts) : Ca
             }
         }
 
+        if (sharedReturn) abi.Params.Add(new AbiParam(ParamRole.ReturnBuffer, -1, ret, PassKind.Integer, IntegerPosition(1), false, 8));
         abi.Params.Add(new AbiParam(ParamRole.MethodInfo, -1, null, PassKind.Integer, IntegerPosition(1), false, 8));
         _cache[(method, key)] = abi;
         return abi;

@@ -15,6 +15,18 @@ public sealed class KlassLayout
         TypeHierarchy, CctorStarted, CctorFinished, InstanceSize, ElementSize, Flags, VTableCount, InterfaceOffsetsCount,
         TypeHierarchyDepth, Rank, Bitflags, VTable, ByvalArg, ThisArg;
 
+    /// <summary>
+    /// stack_slot_size (2022.2 and later; -1 before): how many bytes a value of the class takes where code shared
+    /// by all type arguments keeps one - the size of the struct, or of a reference.
+    /// </summary>
+    public int StackSlotSize = -1;
+
+    /// <summary>fields: the class's FieldInfo records, one after another in the order of its fields.</summary>
+    public int Fields;
+
+    /// <summary>The size of one FieldInfo record: name, type, parent, then offset and token (32 bits each).</summary>
+    public int FieldInfoSize;
+
     /// <summary>Size of one vtable entry: { method pointer, MethodInfo* }.</summary>
     public int VTableEntrySize;
 
@@ -73,7 +85,7 @@ public sealed class KlassLayout
         int U8() => Field(1, 1);
         int Il2CppType() => Field(p + 4 + (p == 8 ? 4 : 0), p); // data pointer + 32 bits of flags, padded
 
-        var k = new KlassLayout { VTableEntrySize = 2 * p };
+        var k = new KlassLayout { VTableEntrySize = 2 * p, FieldInfoSize = 3 * p + 8 };
         Ptr();                          // image
         Ptr();                          // gc_desc
         Ptr();                          // name
@@ -88,7 +100,7 @@ public sealed class KlassLayout
         Ptr();                          // typeMetadataHandle
         Ptr();                          // interopData
         Ptr();                          // klass
-        Ptr();                          // fields
+        k.Fields = Ptr();               // fields
         Ptr();                          // events
         Ptr();                          // properties
         Ptr();                          // methods
@@ -105,7 +117,7 @@ public sealed class KlassLayout
         Field(8, 8);                    // cctor_thread (ALIGN_TYPE(8) size_t)
         Ptr();                          // genericContainerHandle
         k.InstanceSize = U32();
-        if (shape.StackSlotSize) U32(); // stack_slot_size
+        if (shape.StackSlotSize) k.StackSlotSize = U32();
         U32();                          // actualSize
         k.ElementSize = U32();
         U32();                          // native_size

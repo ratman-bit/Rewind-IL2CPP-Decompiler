@@ -14,7 +14,7 @@ public static partial class CopyMatcher
     /// blanked, and what they refer to added by identity - the address itself for what is shared (classes,
     /// strings, constants, the GOT), the order of first use for a variable of the function's own.
     /// </summary>
-    private static Body? DescribeArm64(ProgramAnalysis program, IncrementalHash hash, ulong address)
+    private static Body? DescribeArm64(ProgramAnalysis program, System.Buffers.ArrayBufferWriter<byte> data, ulong address)
     {
         NativeImage image = program.Model.Image;
         A64Cfg cfg = A64Cfg.Build(program.Context, address);
@@ -36,7 +36,7 @@ public static partial class CopyMatcher
             {
                 if (ins.IsInvalid) return null;
                 BinaryPrimitives.WriteUInt32LittleEndian(note, (uint)(ins.Address - address));
-                hash.AppendData(note[..4]);
+                Put(data, note[..4]);
                 uint w = ins.Word;
                 byte tag = 0;
                 ulong identity = 0;
@@ -100,17 +100,17 @@ public static partial class CopyMatcher
                     foreach (byte r in pages.Keys.ToList())
                         if (A64Cfg.Writes(ins, r)) pages.Remove(r);
                 BinaryPrimitives.WriteUInt32LittleEndian(word, w);
-                hash.AppendData(word);
+                Put(data, word);
                 if (tag != 0)
                 {
                     note[0] = tag;
                     BinaryPrimitives.WriteUInt64LittleEndian(note[1..], identity);
-                    hash.AppendData(note[..9]);
+                    Put(data, note[..9]);
                 }
                 count++;
             }
         }
-        return new Body { Code = Finish(hash), Callees = callees.ToArray(), Instructions = count };
+        return new Body { Callees = callees.ToArray(), Instructions = count };
     }
 }
 

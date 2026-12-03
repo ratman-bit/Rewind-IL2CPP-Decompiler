@@ -16,8 +16,14 @@ public static class RecoveryThreads
     public static int Default { get; } =
         int.TryParse(Environment.GetEnvironmentVariable("REWIND_THREADS"), out int asked) && asked > 0 ? asked : Environment.ProcessorCount;
 
-    /// <summary>Methods a thread takes at a time: neighbours ask for the same bodies (their class's accessors and constructors).</summary>
-    private const int Chunk = 8;
+    /// <summary>
+    /// Methods a thread takes at a time (REWIND_RECOVERY_CHUNK). Neighbours ask for the same things (their class's
+    /// templates, its accessors and constructors), which one thread makes for all (RecoveryCache.Begin): with a
+    /// few methods each, all threads were in one class at once and waited for each other. Animal Company's
+    /// assembly, 6 threads: 56 s with 8, 50 s with 64, 48 s with 128, 53 s with 256 (16 threads: 41, 37, 33, 44 s).
+    /// </summary>
+    private static readonly int Chunk =
+        int.TryParse(Environment.GetEnvironmentVariable("REWIND_RECOVERY_CHUNK"), out int chunk) && chunk > 0 ? chunk : 128;
 
     /// <summary>How far the threads may be ahead of what was handed back: results wait in memory until it is their turn.</summary>
     private static readonly int Window =

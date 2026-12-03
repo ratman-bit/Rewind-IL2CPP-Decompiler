@@ -22,6 +22,12 @@ public sealed class NormalizeResult
     public List<CastFact> Casts = [];
     /// <summary>(operation, left, right) triples whose overflow is checked.</summary>
     public HashSet<(Op, Node, Node)> CheckedArithmetic = [];
+    /// <summary>
+    /// The objects whose null checks were taken out, with the block the check ended and the one it led on to:
+    /// IL2CPP checks the object of every instance call but "this" right before the call, so where a call's object
+    /// was not kept (the method never reads it), the check says which object it was.
+    /// </summary>
+    public List<(Node Object, Block Guard, Block Next, ulong At)> NullChecks = [];
     public int GuardsRemoved, HelpersRemoved, RegionsRemoved;
 }
 
@@ -1473,8 +1479,10 @@ public sealed partial class Normalizer(ProgramAnalysis program)
                 if (ReferenceEquals(target, other) || Function.IsTryEntry(term.In[0])) continue;
                 ThrowKind kind = ClassifyThrowBlock(target, out Node? a, out Node? b);
                 if (kind == ThrowKind.None) continue;
-                // A block that also throws on the other side is not a guard around normal flow.
-                if (ClassifyThrowBlock(other, out _, out _) != ThrowKind.None) continue;
+                // A block that also throws on the other side is not a guard around normal flow. (But the stack
+                // protector's check is never part of what the program does, even where it is made right before
+                // the program throws - AArch64 code checks its guard before every way out.)
+                if ((kind != ThrowKind.StackCheck || NoStackChecksBeforeThrows) && ClassifyThrowBlock(other, out _, out _) != ThrowKind.None) continue;
 
                 // The check's exception would be caught: what raises it once the check is gone must be caught too.
                 if (!NoGuardedInRegion && kind is ThrowKind.NullReference or ThrowKind.IndexOutOfRange or ThrowKind.DivideByZero or ThrowKind.ArrayTypeMismatch &&
@@ -1484,6 +1492,8 @@ public sealed partial class Normalizer(ProgramAnalysis program)
 
                 if (kind == ThrowKind.InvalidCast && a != null && b != null)
                     _result.Casts.Add(new CastFact(p, PhiInputFor(a, target, p), PhiInputFor(b, target, p)));
+                if (kind == ThrowKind.NullReference && term.In[0] is { Op: Op.CmpEq or Op.CmpNe } test && test.In[1].IsConstValue(0))
+                    _result.NullChecks.Add((test.In[0], p, other, term.Addr));
                 if (kind == ThrowKind.Overflow) NoteOverflow(term.In[0]);
 
                 RemoveEdge(p, target);
@@ -1500,6 +1510,7 @@ public sealed partial class Normalizer(ProgramAnalysis program)
     }
 
     private static readonly bool NoGuardedInRegion = Environment.GetEnvironmentVariable("REWIND_NO_GUARDED_IN_REGION") != null;
+    private static readonly bool NoStackChecksBeforeThrows = Environment.GetEnvironmentVariable("REWIND_NO_STACK_CHECKS_BEFORE_THROWS") != null;
     private static readonly bool GuardedTrace = Environment.GetEnvironmentVariable("REWIND_GUARDED_TRACE") != null;
     private static readonly bool NoLateGuardCuts = Environment.GetEnvironmentVariable("REWIND_NO_LATE_GUARD_CUTS") != null;
 

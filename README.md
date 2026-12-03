@@ -231,7 +231,7 @@ debug symbols are all there to compare against.
 | Method addresses against debug symbols | 39,257 of 39,257 (Windows x64, v39), 34,680 of 34,680 (Android ARM64, v39), 10,229 of 10,229 (Android, v31.1) |
 | Rebuilt assemblies against the originals | identical type, field and method tokens and signatures; 43,141 of 43,141 overrides; 133,358 of 133,358 attributes |
 | Runtime function identification | no wrong identifications in 5 build configurations, including 2 the library wasn't built from |
-| Behavior of recovered code | 163 of 179 comparable test methods behave exactly like the original on up to 60 inputs each (the 6000.3.12f1 test project, Windows x64; 162 for the Android ARM64 build) |
+| Behavior of recovered code | 165 of 179 comparable test methods behave exactly like the original on up to 60 inputs each (the 6000.3.12f1 test project, Windows x64; 162 for the Android ARM64 build) |
 
 The behavior check is `rewind-lab diff-exec`. It loads the original assembly and the rebuilt one side by side,
 calls the same static methods with the same inputs, and compares the results, any exceptions and any changes
@@ -245,12 +245,12 @@ gap marked.
 
 | Unity version | Metadata | Method addresses against debug symbols | Complete bodies, the project's own assembly | Complete bodies, whole game |
 | --- | --- | --- | --- | --- |
-| 2020.3.49f1 | v27.1 | 106,376 of 106,376 | 508 of 514 (98.8%) | 92,891 of 95,857 (96.9%) |
-| 2021.3.45f2 | v31 | 117,312 of 117,312 | 506 of 514 (98.4%) | 101,463 of 105,241 (96.4%) |
-| 2022.3.62f3 | v31.1 | 125,112 of 125,112 | 508 of 516 (98.4%) | 108,757 of 112,687 (96.5%) |
-| 6000.0.85f2 | v31.1 | 136,870 of 136,870 | 506 of 514 (98.4%) | 118,074 of 123,449 (95.6%) |
-| 6000.2.9f1 | v31.1 | 138,340 of 138,340 | 508 of 516 (98.4%) | 119,382 of 124,794 (95.7%) |
-| 6000.3.12f1 | v39 | 146,603 of 146,603 | 508 of 516 (98.4%) | 126,299 of 132,027 (95.7%) |
+| 2020.3.49f1 | v27.1 | 106,376 of 106,376 | 508 of 514 (98.8%) | 92,914 of 95,857 (96.9%) |
+| 2021.3.45f2 | v31 | 117,312 of 117,312 | 506 of 514 (98.4%) | 101,495 of 105,241 (96.4%) |
+| 2022.3.62f3 | v31.1 | 125,112 of 125,112 | 508 of 516 (98.4%) | 108,778 of 112,687 (96.5%) |
+| 6000.0.85f2 | v31.1 | 136,870 of 136,870 | 506 of 514 (98.4%) | 118,132 of 123,449 (95.7%) |
+| 6000.2.9f1 | v31.1 | 138,340 of 138,340 | 508 of 516 (98.4%) | 119,439 of 124,794 (95.7%) |
+| 6000.3.12f1 | v39 | 146,603 of 146,603 | 508 of 516 (98.4%) | 126,384 of 132,027 (95.7%) |
 
 The whole game includes Unity's and .NET's own class libraries, which is most of the code.
 
@@ -262,20 +262,20 @@ collection). The 6000.3.12f1 library is an earlier one, built from another proje
 project's builds were new to it. None of the six libraries made a wrong identification on a build it wasn't
 built from.
 
-Bodies in those held-out builds are a different matter: Master builds recover fewer. 85.4% to 86.6% of the
+Bodies in those held-out builds are a different matter: Master builds recover fewer. 85.5% to 86.6% of the
 whole game is complete in the five Master builds optimized for size, and 88.0% in the 2020.3 one.
 
-The behavior check gives the same picture on every version. On 6000.3.12f1, 163 of the project's 179
+The behavior check gives the same picture on every version. On 6000.3.12f1, 165 of the project's 179
 comparable methods behave exactly like the original, and the other versions are within three methods of
-that (161 to 166 of 178 or 179). The methods that differ are mostly the same ones on every version. Some
+that (163 to 166 of 178 or 179). The methods that differ are mostly the same ones on every version. Some
 return objects that are never equal between two runs (iterators, delegates) and some run into the time
 limit. The rest are real differences: exception handling, generic code, async methods and a few array and
 string methods.
 
 Without a library for its own version, a game is read with whichever other library recognizes most of its
-runtime. Taking each game's own library away left 77.1% of the 2020.3.49f1 game complete instead of 96.9%,
-and 94.8% instead of 96.5% for 2022.3.62f3. For 2021.3.45f2 it made little difference (96.2% instead of
-96.4%), and for the three Unity 6 versions next to none (8 methods at most).
+runtime. Taking each game's own library away left 77.2% of the 2020.3.49f1 game complete instead of 96.9%,
+and 94.8% instead of 96.5% for 2022.3.62f3. For 2021.3.45f2 it made little difference (96.3% instead of
+96.4%), and for the three Unity 6 versions next to none (9 methods at most).
 
 ### Android (ARM64)
 
@@ -289,8 +289,8 @@ two libraries, applied to the other version's build, made no wrong identificatio
 | What was checked | Android ARM64 | The same project for Windows x64 |
 | --- | --- | --- |
 | Complete bodies, the project's own assembly | 502 of 516 (97.3%) | 508 of 516 (98.4%) |
-| Complete bodies, whole game | 125,062 of 130,615 (95.7%) | 126,299 of 132,027 (95.7%) |
-| Behavior check: comparable methods that behave exactly like the original | 162 of 179 | 163 of 179 |
+| Complete bodies, whole game | 125,465 of 130,615 (96.1%) | 126,384 of 132,027 (95.7%) |
+| Behavior check: comparable methods that behave exactly like the original | 162 of 179 | 165 of 179 |
 
 Most of what is left on ARM64 the x64 build has as well (fully shared generic code, code inlined from other
 classes). On top of that come stack buffers handed around as pointers, and calls whose object clang stopped
@@ -317,9 +317,12 @@ to unknown code. Addresses that the compiler builds in two steps were not put to
 return a `Vector3` or a `Color` through a pointer lost all but the first component - in some bodies that counted
 as complete, the rest had been filled with zeros. With those fixed, more SIMD instructions read, the private
 copies described above and `[ThreadStatic]` fields, 158,289 of the 162,306 bodies are complete (97.5%), and no
-body that was complete before is incomplete now. What is still open there is mostly calls on objects the code
-did not keep, addresses whose base has no known type, stack buffers used as data, and exception handling that
-could not be rebuilt.
+body that was complete before is incomplete now. A call on an object the code did not keep is now made on the
+object checked for null before it (or on `this`) where the method's own code shows that it never reads its
+object, and an object of a type the method cannot be called on is marked as a gap instead of being written out;
+with that, 158,729 bodies are complete (97.8%). What is still open there is mostly calls on objects the code
+did not keep where the method does read its object, addresses whose base has no known type, stack buffers
+used as data, and exception handling that could not be rebuilt.
 
 ## What it can't do yet
 
@@ -328,7 +331,10 @@ could not be rebuilt.
   gaps. 32-bit ARM and x86 builds, and x64 builds for systems other than Windows, get complete types and
   signatures but placeholder bodies.
 - Generic methods, and methods of generic types, are recovered from the code their instantiations over
-  reference types share. A definition that is only compiled for value types still gets a placeholder body.
+  reference types share. A definition that is only compiled for value types is recovered from the fully shared
+  code IL2CPP compiles for every type argument (Unity 2022.2 and later), which reads the size of `T` at run time
+  and moves `T` with `memcpy`. Its copies, arrays and fields are read back; the calls it makes through the
+  runtime (invokers, constrained calls) are still marked as gaps.
   Where the shared code doesn't say which instantiation a call is to, the call is marked as a gap.
 - `try`/`catch`/`finally` blocks are rebuilt, but not always. When a value is kept in a register across a
   caught exception, or the end of a `catch` can't be found, the method is flagged.

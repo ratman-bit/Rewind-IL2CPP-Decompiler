@@ -43,14 +43,29 @@ internal static class GapCover
         // the same file gave the same code for every method.
         string? digestPath = Environment.GetEnvironmentVariable("REWIND_GAP_DIGEST");
         var methods = new List<MethodDef>();
+        // REWIND_GAP_GENERICS: the generic definitions instead, each recovered from the body its instantiations
+        // share, as the decompiler writes it (see Decompiler.SharedBody); listed by that body's address.
+        bool generics = Environment.GetEnvironmentVariable("REWIND_GAP_GENERICS") != null;
+        var bodies = new List<MethodInst?>();
         foreach (MethodDef method in model.Methods)
         {
-            if (method.Address == 0) continue;
             if (assemblyFilter != null && method.DeclaringType.Assembly.Name != assemblyFilter) continue;
-            if (method.DeclaringType.GenericParameters.Length != 0 || method.GenericParameters.Length != 0) continue;
+            bool generic = method.DeclaringType.GenericParameters.Length != 0 || method.GenericParameters.Length != 0;
             if (!Rewind.Output.AssemblyEmitter.HasIlBody(method)) continue;
+            if (generics)
+            {
+                if (generic && Rewind.Output.Decompiler.SharedBody(model, program, method) is { } open)
+                {
+                    methods.Add(method);
+                    bodies.Add(open);
+                }
+                continue;
+            }
+            if (method.Address == 0 || generic) continue;
             methods.Add(method);
+            bodies.Add(null);
         }
+        ulong AddressOf(int i) => bodies[i]?.Address ?? methods[i].Address;
         // REWIND_GAP_ORDER=reverse, or a number to shuffle by: the order the methods are recovered in. What a
         // method is recovered as must not depend on it (the lists are written in the methods' own order).
         int[] order = Enumerable.Range(0, methods.Count).ToArray();
@@ -74,7 +89,7 @@ internal static class GapCover
                 foreach (var (thread, (method, started)) in underWay)
                 {
                     double seconds = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalSeconds;
-                    if (seconds >= 15) Console.Error.WriteLine($"  under way for {seconds:F0} s on thread {thread}: 0x{methods[method].Address:X} {methods[method].FullName}");
+                    if (seconds >= 15) Console.Error.WriteLine($"  under way for {seconds:F0} s on thread {thread}: 0x{AddressOf(method):X} {methods[method].FullName}");
                 }
             }, null, 20000, 20000)
             : null;
@@ -84,10 +99,10 @@ internal static class GapCover
                 if (progress) underWay[Environment.CurrentManagedThreadId] = (order[k], System.Diagnostics.Stopwatch.GetTimestamp());
                 try
                 {
-                    HMethod h = pipeline.Recover(methods[order[k]]);
+                    HMethod h = bodies[order[k]] is { } open ? pipeline.Recover(open) : pipeline.Recover(methods[order[k]]);
                     string? text = digestPath != null ? HirPrinter.Print(h) + "\n" + string.Join("\n", h.Problems) : null;
                     // REWIND_GAP_SHOW=<address>;<address>: what those methods were recovered as, next to the digests.
-                    if (text != null && shown.Contains(methods[order[k]].Address)) File.WriteAllText($"{digestPath}.0x{methods[order[k]].Address:X}.txt", text);
+                    if (text != null && shown.Contains(AddressOf(order[k]))) File.WriteAllText($"{digestPath}.0x{AddressOf(order[k]):X}.txt", text);
                     return (Problems: h.Problems.Distinct().ToList(), Digest: text != null ? Digest(text) : null, Crash: (string?)null);
                 }
                 catch (Exception e)
@@ -119,23 +134,23 @@ internal static class GapCover
         {
             MethodDef method = methods[i];
             total++;
-            digestLines?.Add($"0x{method.Address:X}\t{method.FullName}\t{digests[i] ?? "crash " + crashes[i]}");
+            digestLines?.Add($"0x{AddressOf(i):X}\t{method.FullName}\t{digests[i] ?? "crash " + crashes[i]}");
             if (problems[i] is { } found)
             {
-                listed?.Add($"0x{method.Address:X}\t{method.FullName}\t{(found.Count == 0 ? "complete" : string.Join(" | ", found.Take(4)))}");
+                listed?.Add($"0x{AddressOf(i):X}\t{method.FullName}\t{(found.Count == 0 ? "complete" : string.Join(" | ", found.Take(4)))}");
                 if (found.Count == 0) { clean++; continue; }
                 perMethod.Add(found.Select(Kind).ToHashSet());
             }
             else
             {
-                listed?.Add($"0x{method.Address:X}\t{method.FullName}\tcrash {crashes[i]}");
+                listed?.Add($"0x{AddressOf(i):X}\t{method.FullName}\tcrash {crashes[i]}");
                 crashed++;
                 perMethod.Add(["crash"]);
             }
         }
         if (listPath != null) File.WriteAllLines(listPath, listed!);
         if (digestPath != null) File.WriteAllLines(digestPath, digestLines!);
-        Console.WriteLine($"{total} methods: {clean} complete ({100.0 * clean / Math.Max(1, total):F1}%), {perMethod.Count} blocked, {crashed} crashed");
+        Console.WriteLine($"{total} {(generics ? "generic definitions" : "methods")}: {clean} complete ({100.0 * clean / Math.Max(1, total):F1}%), {perMethod.Count} blocked, {crashed} crashed");
 
         var fixedKinds = new HashSet<string>();
         int done = clean;

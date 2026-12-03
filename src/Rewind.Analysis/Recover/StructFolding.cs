@@ -34,6 +34,7 @@ internal static class StructFolding
         }
         // (After the folding: a store that repeats one before may still be part of a whole made anew.)
         if (!NoRepeatedStores && DropRepeatedStores(method, program)) any = true;
+        if (!NoByteCopies && ByteCopies(method, program)) any = true;
         if (!NoUnionCopies && UnionCopies(method, program, pipeline)) any = true;
         if (!NoUnionCopies && !NoHeldCopies && HeldUnionCopies(method, program, pipeline)) any = true;
         if (ForwardWholeValues(method, pipeline)) any = true;
@@ -1222,6 +1223,148 @@ internal static class StructFolding
             foreach (HStmt s in block.Statements)
                 EnumeratorLoops.Rewrite(s, Map);
         return any;
+    }
+
+    private static readonly bool NoByteCopies = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_BYTE_COPIES") != null;
+
+    /// <summary>
+    /// A struct whose fields lie over one another, copied as its bytes: a run of stores into one struct, each
+    /// putting in the same bytes of one other struct of its type - a field there, or the low or high half of a
+    /// field twice as wide - that together fill every byte that is a field's. "d.flags = s.flags; d.hi = s.hi;
+    /// d.lo = (int)s.ulomidLE; d.mid = (int)(s.ulomidLE >> 32); d.ulomidLE = s.ulomidLE" is "d = s". Where the
+    /// bytes were read into temporaries before the source was given something else ("t1 = s.flags; t2 = s.hi;
+    /// t3 = s.ulomidLE; s = other; d.flags = t1; d.hi = t2; d.ulomidLE = t3": the compiler keeps the copy in
+    /// registers where the source had a variable), the source is taken whole where it was read ("c = s") and
+    /// stored whole where its parts were ("d = c"); it must not change from the first of those reads to the last.
+    /// (FoldBlock does the rest: stores that lie beside one another, each the same field of the source.)
+    /// </summary>
+    private static bool ByteCopies(HMethod method, ProgramAnalysis program)
+    {
+        bool any = false;
+        Usage usage = Usage.Of(method);
+        foreach (HBlock block in method.Blocks)
+        {
+            List<HStmt> s = block.Statements;
+            for (int i = 0; i < s.Count; i++)
+            {
+                if (s[i] is not HAssign { Target: HField { Object: { } place } first } || first.Field.IsStatic) continue;
+                TypeDef owner = first.Field.DeclaringType;
+                TypeSig? type = place.Type;
+                if (!owner.IsValueType || owner.IsEnum || !IsStruct(type) || !ReferenceEquals(type!.Definition, owner) || !Overlaid(program, type)) continue;
+                if (place is not (HLocal or HArg or HField or HElement or HDeref) || !HirBuilder.IsPure(place)) continue;
+                TypeLayout layout = program.Layouts.Of(type);
+                if (!layout.Known || layout.Size <= 0 || layout.Size > 64) continue;
+
+                // The run, and where each stored value comes from.
+                HExpr? source = null;
+                var reads = new List<int>();
+                bool direct = false;
+                var covered = new bool[layout.Size];
+                int end = -1;
+                for (int j = i; j < s.Count; j++)
+                {
+                    if (s[j] is not HAssign { Target: HField { Object: { } o } g, Value: var value } || g.Field.IsStatic ||
+                        !ReferenceEquals(g.Field.DeclaringType, owner) || !HirCleanup.Same(o, place) || SlotIn(layout, g.Field) is not { } slot)
+                        break;
+                    int readAt = -1;
+                    if (value is HLocal { Variable: var temp } && usage.IsTemp(temp))
+                    {
+                        for (int k = i - 1; k >= 0 && readAt < 0; k--)
+                            if (s[k] is HAssign { Target: HLocal { Variable: var set } } && ReferenceEquals(set, temp))
+                                readAt = k;
+                        if (readAt < 0) break;
+                        value = ((HAssign)s[readAt]).Value;
+                    }
+                    if (Slice(value, layout, type) is not { } part || part.Offset != slot.Offset || part.Size < slot.Size) break;
+                    if (source == null) source = part.Of;
+                    else if (!Twins(source, part.Of)) break;
+                    if (readAt >= 0) reads.Add(readAt);
+                    else direct = true;
+                    for (int b = slot.Offset; b < slot.Offset + slot.Size && b < layout.Size; b++) covered[b] = true;
+                    end = j;
+                }
+                if (source == null || end <= i || (direct && reads.Count > 0)) continue;
+                bool whole = true;
+                foreach (FieldSlot slot in layout.Fields)
+                    for (int b = Math.Max(0, slot.Offset); b < slot.Offset + slot.Size && b < layout.Size; b++)
+                        if (!covered[b]) whole = false;
+                if (!whole || HirCleanup.Same(source, place) || !HirBuilder.IsPure(source)) continue;
+
+                var rebuilt = new List<HStmt>(s.Count);
+                if (direct)
+                {
+                    // (Read along the run itself: the source must not be what the run writes.)
+                    if (MayOverlap(source, place)) continue;
+                    for (int k = 0; k < s.Count; k++)
+                        if (k == i) rebuilt.Add(new HAssign(place, source) { Address = s[i].Address });
+                        else if (k < i || k > end) rebuilt.Add(s[k]);
+                }
+                else
+                {
+                    reads.Sort();
+                    if (reads.Distinct().Count() != reads.Count || !Movable(source, s, reads[0], reads[^1], null)) continue;
+                    HVar copy = method.NewLocal(type, "s");
+                    var held = new HashSet<int>(reads);
+                    for (int k = 0; k < s.Count; k++)
+                    {
+                        if (k == reads[0]) rebuilt.Add(new HAssign(new HLocal(copy) { Type = type }, source) { Address = s[k].Address });
+                        else if (k == i) rebuilt.Add(new HAssign(place, new HLocal(copy) { Type = type }) { Address = s[i].Address });
+                        else if (!held.Contains(k) && (k < i || k > end)) rebuilt.Add(s[k]);
+                    }
+                }
+                s.Clear();
+                s.AddRange(rebuilt);
+                usage = Usage.Of(method);
+                any = true;
+                i = -1;
+            }
+        }
+        return any;
+    }
+
+    private static FieldSlot? SlotIn(TypeLayout layout, FieldDef field)
+    {
+        foreach (FieldSlot slot in layout.Fields)
+            if (ReferenceEquals(slot.Field, field))
+                return slot;
+        return null;
+    }
+
+    /// <summary>
+    /// Which bytes of which struct a value is: a field of the struct, shifted down by whole bytes and cut to a
+    /// width by conversions (as much of it as lies within the field).
+    /// </summary>
+    private static (HExpr Of, int Offset, int Size)? Slice(HExpr value, TypeLayout layout, TypeSig type)
+    {
+        int width = int.MaxValue;
+        while (value is HConv { Kind: var kind } conv)
+        {
+            int to = kind switch
+            {
+                HConvKind.I1 or HConvKind.U1 => 1,
+                HConvKind.I2 or HConvKind.U2 => 2,
+                HConvKind.I4 or HConvKind.U4 => 4,
+                HConvKind.I8 or HConvKind.U8 => 8,
+                _ => 0,
+            };
+            if (to == 0) return null;
+            width = Math.Min(width, to);
+            value = conv.Operand;
+        }
+        int shift = 0;
+        if (value is HBinary { Op: HBinaryOp.Shr or HBinaryOp.ShrUn, Right: HConst { Value: var bits } } shifted)
+        {
+            long by = bits switch { int n => n, long n => n, uint n => n, byte n => n, _ => -1 };
+            if (by <= 0 || by % 8 != 0 || by >= 64) return null;
+            shift = (int)by / 8;
+            value = shifted.Left;
+            while (value is HConv { Kind: HConvKind.I8 or HConvKind.U8 or HConvKind.I4 or HConvKind.U4 } wider) value = wider.Operand;
+        }
+        if (value is not HField { Object: { } of, Field: var field } || field.IsStatic || !SameType(of.Type, type) || SlotIn(layout, field) is not { } read) return null;
+        // (Signed or not, a shift leaves the bytes wanted as they are while they lie within the field.)
+        int size = Math.Min(width, read.Size - shift);
+        if (size <= 0) return null;
+        return (of, read.Offset + shift, size);
     }
 
     private static readonly bool NoHeldCopies = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_HELD_COPIES") != null;

@@ -111,6 +111,70 @@ internal sealed class SRgctx(IReadOnlyList<Rewind.Runtime.RgctxItem> items, Type
     public TypeSig[] ClassArguments = classArguments, MethodArguments = methodArguments;
 }
 
+// ---- fully shared generic code (Unity 2022.2 and later) ----------------------------------------------------------
+//
+// IL2CPP compiles one body for all the type arguments a generic method may be given ("fully shared": T may be a
+// reference or a struct of any size). It reads what it needs of T from T's runtime class: how many bytes a T
+// takes, whether T is a value type. A T lives in memory of that size - on the stack, in an array, behind a
+// pointer - and is moved with memcpy.
+
+/// <summary>How many bytes a value of a type takes where shared code keeps one (Il2CppClass::stack_slot_size, or an array class's element_size).</summary>
+internal sealed class SSizeOf(TypeSig type) : Sem
+{
+    public TypeSig Type = type;
+}
+
+/// <summary>
+/// The runtime record (FieldInfo) of a field of a class, read from the class's array of them ("klass->fields +
+/// Index"): fully shared code asks the runtime where such a field is, as where a field after a T is depends on T.
+/// </summary>
+internal sealed class SClassField(TypeSig owner, int index) : Sem
+{
+    public TypeSig Owner = owner;
+    public int Index = index;
+}
+
+/// <summary>"sizeof(T) + 15": the room for a T before it is rounded to 16 bytes and taken off the stack (see SAlloca).</summary>
+internal sealed class SRoundingSize(TypeSig type) : Sem
+{
+    public TypeSig Type = type;
+}
+
+/// <summary>The word of a class's own Il2CppType that holds its flags; the top bit says whether the type is a value type.</summary>
+internal sealed class SValueTypeWord(TypeSig type) : Sem
+{
+    public TypeSig Type = type;
+}
+
+/// <summary>Whether a type is a value type (Wanted), or is not.</summary>
+internal sealed class SIsValueType(TypeSig type, bool wanted) : Sem
+{
+    public TypeSig Type = type;
+    public bool Wanted = wanted;
+}
+
+/// <summary>
+/// An argument of a type that fully shared code does not know: the register holds the value itself when the type
+/// is a reference type, and the address of the value when it is a value type. The code takes the address either
+/// way ("is a value type ? the register : the address of where it was put"); that address is the argument's.
+/// </summary>
+internal sealed class SSharedArg(HExpr argument, TypeSig type) : Sem
+{
+    public HExpr Argument = argument;
+    public TypeSig Type = type;
+}
+
+/// <summary>
+/// An address in the stack memory fully shared code makes at run time for one T ("alloca(sizeof(T))"):
+/// Offset bytes from where the allocation (At, the subtraction from the stack pointer) put the stack pointer.
+/// </summary>
+internal sealed class SAlloca(TypeSig type, Rewind.Analysis.Ir.Node at, long offset) : Sem
+{
+    public TypeSig Type = type;
+    public Rewind.Analysis.Ir.Node At = at;
+    public long Offset = offset;
+}
+
 /// <summary>Il2CppType* constant (what ldtoken yields for a type).</summary>
 internal sealed class SType(TypeSig type) : Sem
 {

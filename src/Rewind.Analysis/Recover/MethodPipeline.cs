@@ -353,43 +353,98 @@ public sealed class MethodPipeline
         return false;
     }
 
+    // (Read once: Lift runs for every method many times over.)
+    private static readonly bool NoX64TryPrologues = Environment.GetEnvironmentVariable("REWIND_NO_X64_TRY_PROLOGUES") != null;
+    private static readonly bool NoTryPrologues = Environment.GetEnvironmentVariable("REWIND_NO_TRY_PROLOGUES") != null;
+    private static readonly bool NoConstantDivisions = Environment.GetEnvironmentVariable("REWIND_NO_CONSTANT_DIVISIONS") != null;
+    private static readonly bool NoArgTrim = Environment.GetEnvironmentVariable("REWIND_NO_ARG_TRIM") != null;
+    private static readonly bool NoLeftovers = Environment.GetEnvironmentVariable("REWIND_NO_LEFTOVERS") != null;
+    private static readonly bool NoBlockCopies = Environment.GetEnvironmentVariable("REWIND_NO_BLOCK_COPIES") != null;
+    private static readonly bool NoLeaveTargets = Environment.GetEnvironmentVariable("REWIND_NO_LEAVE_TARGETS") != null;
+    private static readonly bool NoExceptionStacks = Environment.GetEnvironmentVariable("REWIND_NO_EXCEPTION_STACKS") != null;
+    private static readonly bool NoParked = Environment.GetEnvironmentVariable("REWIND_NO_PARKED") != null;
+    private static readonly bool NoClassSplit = Environment.GetEnvironmentVariable("REWIND_NO_CLASS_SPLIT") != null;
+    private static readonly bool NoWidenedConstants = Environment.GetEnvironmentVariable("REWIND_NO_WIDENED_CONSTANTS") != null;
+
+    /// <summary>
+    /// A generic definition recovered from the body its instantiations share (with its own type parameters as the
+    /// type arguments), where that body is the fully shared one (see CallingConvention.SharedOf): the way the body
+    /// is called is that of the instantiation it was compiled for - a T handed over as a value or an address, a T
+    /// given back through a pointer after the arguments - while what the parameters are is the definition's own.
+    /// Null for any other body.
+    /// </summary>
+    private MethodAbi? SharedBodyAbi(MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs, ulong address)
+    {
+        if (!classArgs.Concat(methodArgs).Any(a => a is GenericParamSig) || !_program.Model.InstsByAddress.TryGetValue(address, out List<MethodInst>? insts)) return null;
+        MethodInst? compiled = insts.FirstOrDefault(i => ReferenceEquals(i.Method, method) &&
+            i.ClassArguments.Concat(i.MethodArguments).Any(a => CallingConvention.SharedOf(a) != SharedKind.None));
+        if (compiled == null) return null;
+        MethodAbi shared = _program.Abi.For(compiled);
+        TypeSig ret = _program.Model.Sigs.Substitute(method.ReturnType, classArgs, methodArgs);
+        TypeSig thisType = classArgs.Length != 0 && method.DeclaringType.GenericParameters.Length != 0
+            ? _program.Model.Sigs.GenericInst(method.DeclaringType, classArgs)
+            : method.DeclaringType.Sig;
+        var open = new MethodAbi
+        {
+            Return = shared.Return,
+            ReturnType = ret,
+            ReturnSize = shared.ReturnSize,
+            ReturnCount = shared.ReturnCount,
+            ReturnIsDouble = shared.ReturnIsDouble,
+            Known = shared.Known,
+        };
+        foreach (AbiParam p in shared.Params)
+            open.Params.Add(p with
+            {
+                Type = p.Role switch
+                {
+                    ParamRole.This => thisType,
+                    ParamRole.Argument => _program.Model.Sigs.Substitute(method.Parameters[p.ArgumentIndex].Type, classArgs, methodArgs),
+                    ParamRole.ReturnBuffer => ret,
+                    _ => p.Type,
+                },
+            });
+        return open;
+    }
+
     public LiftedMethod Lift(MethodDef method, TypeSig[]? classArgs = null, TypeSig[]? methodArgs = null, ulong address = 0)
     {
         classArgs ??= [];
         methodArgs ??= [];
         MethodAbi abi = _program.Abi.For(method, classArgs, methodArgs);
+        if (address != 0 && SharedBodyAbi(method, classArgs, methodArgs, address) is { } shared) abi = shared;
         Function fn = _lifter.Lift(address != 0 ? address : method.Address);
         CheckShape(fn, "lifting");
         // (Only calls raise exceptions - with landing pads as with MSVC's funclets - so what a try statement stores
         // before its first call is stored before it.)
-        if ((!fn.Regs.SharedPositions || Environment.GetEnvironmentVariable("REWIND_NO_X64_TRY_PROLOGUES") == null) &&
-            Environment.GetEnvironmentVariable("REWIND_NO_TRY_PROLOGUES") == null) TryPrologues.Run(fn);
+        if ((!fn.Regs.SharedPositions || !NoX64TryPrologues) &&
+            !NoTryPrologues) TryPrologues.Run(fn);
         MathCalls.Run(fn, _program.Helpers);
         TrimReturns(fn, abi);
         NormalizeResult normalization = _normalizer.Run(fn);
         CheckShape(fn, "normalizing");
-        if (Environment.GetEnvironmentVariable("REWIND_NO_CONSTANT_DIVISIONS") == null && ConstantDivisions.Run(fn)) DeadCode.Run(fn);
-        if (Environment.GetEnvironmentVariable("REWIND_NO_ARG_TRIM") == null && TrimCallArguments(fn))
+        if (!NoConstantDivisions && ConstantDivisions.Run(fn)) DeadCode.Run(fn);
+        if (!NoArgTrim && TrimCallArguments(fn))
         {
             DeadCode.Run(fn);
             _normalizer.Cleanup(fn);
         }
-        if (Environment.GetEnvironmentVariable("REWIND_NO_LEFTOVERS") == null && UndefinedValues.Run(fn, Leftovers(fn, abi), deadArguments: !fn.Regs.SharedPositions))
+        if (!NoLeftovers && UndefinedValues.Run(fn, Leftovers(fn, abi), deadArguments: !fn.Regs.SharedPositions))
         {
             DeadCode.Run(fn);
             _normalizer.Cleanup(fn);
         }
-        if (Environment.GetEnvironmentVariable("REWIND_NO_BLOCK_COPIES") == null)
+        if (!NoBlockCopies)
         {
             if (BlockCopies.CollapseLoops(fn)) _normalizer.Cleanup(fn);
             if (BlockCopies.Extend(fn)) DeadCode.Run(fn);
             CheckShape(fn, "block copies");
         }
-        if (Environment.GetEnvironmentVariable("REWIND_NO_LEAVE_TARGETS") == null && LeaveTargets.Run(fn)) _normalizer.Cleanup(fn);
-        if (Environment.GetEnvironmentVariable("REWIND_NO_EXCEPTION_STACKS") == null && ExceptionStacks.Run(fn, _program.Helpers)) _normalizer.Cleanup(fn);
+        if (!NoLeaveTargets && LeaveTargets.Run(fn)) _normalizer.Cleanup(fn);
+        if (!NoExceptionStacks && ExceptionStacks.Run(fn, _program.Helpers)) _normalizer.Cleanup(fn);
         CheckShape(fn, "exception stacks");
         Dictionary<int, int> boxes = InPlaceBoxes(fn);
-        if (Environment.GetEnvironmentVariable("REWIND_NO_PARKED") == null && ParkedAddresses.Run(fn, (call, input) => EscapeExtent(call, input, fn, boxes)))
+        if (!NoParked && ParkedAddresses.Run(fn, (call, input) => EscapeExtent(call, input, fn, boxes)))
         {
             DeadCode.Run(fn);
             _normalizer.Cleanup(fn);
@@ -410,7 +465,7 @@ public sealed class MethodPipeline
         CheckShape(fn, "stack promotion");
         if (LoopValues.Run(fn, ArgumentBits)) _normalizer.Cleanup(fn);
         CheckShape(fn, "loop values");
-        if (Environment.GetEnvironmentVariable("REWIND_NO_CLASS_SPLIT") == null && ClassMerges.Run(fn, IsClassOrMethodSlot,
+        if (!NoClassSplit && ClassMerges.Run(fn, IsClassOrMethodSlot,
                 fn.Regs.SharedPositions ? null : slot => _program.Model.ResolveUsageSlot(slot) != null))
         {
             // The copies read their own slots now: those reads are the slots' values.
@@ -418,7 +473,7 @@ public sealed class MethodPipeline
             _normalizer.Cleanup(fn);
         }
         CheckShape(fn, "class merges");
-        if (Environment.GetEnvironmentVariable("REWIND_NO_WIDENED_CONSTANTS") == null) FoldWidenedConstants(fn);
+        if (!NoWidenedConstants) FoldWidenedConstants(fn);
         return new LiftedMethod
         {
             Method = method,
@@ -475,13 +530,18 @@ public sealed class MethodPipeline
     }
 
     /// <summary>The arguments a method is handed on the stack: where (from the entry stack pointer), and how many bytes of the slot they are.</summary>
+    private static readonly bool NoStackMethodInfo = Environment.GetEnvironmentVariable("REWIND_NO_STACK_METHOD_INFO") != null;
+
     private static Dictionary<int, int>? StackArguments(MethodAbi abi, RegisterModel regs)
     {
         if (!abi.Known) return null;
         Dictionary<int, int>? result = null;
         foreach (AbiParam p in abi.Params)
         {
-            if (p.Role != ParamRole.Argument || !regs.IsStackPosition(p.Position)) continue;
+            // (The method's own MethodInfo* and the pointer a value is given back through count as well: fully
+            // shared code with four arguments or more reads its MethodInfo* from the stack.)
+            if (p.Role is not (ParamRole.Argument or ParamRole.MethodInfo or ParamRole.ReturnBuffer) || !regs.IsStackPosition(p.Position)) continue;
+            if (p.Role != ParamRole.Argument && NoStackMethodInfo) continue;
             int bytes = p.Pass switch
             {
                 PassKind.Indirect => 8,
@@ -768,12 +828,34 @@ public sealed class MethodPipeline
             return null;
         }
         int left = _left - 1; // how deep what is asked for may ask in turn
-        if (kept != null &&
-            ((kept.TryGetValue((key, RecoveryCache.Whole), out RecoveryCache.Body? known) && known.Used <= left) || kept.TryGetValue((key, left), out known)))
+        var shared = kept as System.Collections.Concurrent.ConcurrentDictionary<(TKey Key, int Left), RecoveryCache.Body>;
+        RecoveryCache.Making? mine = null;
+        while (true)
         {
-            Note(outer, known.Used, known.Cut);
-            return known.Statements;
+            if (kept != null &&
+                ((kept.TryGetValue((key, RecoveryCache.Whole), out RecoveryCache.Body? known) && known.Used <= left) || kept.TryGetValue((key, left), out known)))
+            {
+                Note(outer, known.Used, known.Cut);
+                return known.Statements;
+            }
+            // (Made by one thread for all of them: one that finds it being made waits, and looks again.)
+            if (shared == null || Kept.Begin((key, left), out mine)) break;
         }
+        try
+        {
+            return Make(kept, shared, key, kind, recover, outer, left);
+        }
+        finally
+        {
+            Kept.End((key, left), mine);
+        }
+    }
+
+    private HMethod? Make<TKey>(IDictionary<(TKey Key, int Left), RecoveryCache.Body>? kept,
+        System.Collections.Concurrent.ConcurrentDictionary<(TKey Key, int Left), RecoveryCache.Body>? shared, TKey key, RecoveryStats.Kind kind,
+        Func<HMethod?> recover, Asking? outer, int left)
+        where TKey : notnull
+    {
         var asking = new Asking();
         _asking.Add(asking);
         _left = left;
@@ -800,7 +882,7 @@ public sealed class MethodPipeline
         var made = new RecoveryCache.Body(body, asking.Used, asking.Cut);
         if (RecoveryCache.Check && body != null) made.Text = HirPrinter.Print(body);
         (TKey, int) at = (key, asking.Cut ? left : RecoveryCache.Whole);
-        if (kept is System.Collections.Concurrent.ConcurrentDictionary<(TKey Key, int Left), RecoveryCache.Body> shared) return shared.GetOrAdd(at, made).Statements;
+        if (shared != null) return shared.GetOrAdd(at, made).Statements;
         kept[at] = made;
         return body;
     }
@@ -1342,6 +1424,9 @@ public sealed class MethodPipeline
     /// argument but a leftover of earlier code - and as long as the call "uses" it, that leftover (a class
     /// pointer, a stack address, a merge of unrelated values) has to be explained for nothing.
     /// </summary>
+    /// <summary>For TrimCallArguments: the positions the candidates of a call target take (Unknown: one of them is not known).</summary>
+    private readonly Dictionary<ulong, (HashSet<int> Integer, HashSet<int> Floating, HashSet<ArgSlot> Exact, bool Unknown)> _takenAt = [];
+
     private bool TrimCallArguments(Function fn)
     {
         bool changed = false;
@@ -1352,24 +1437,30 @@ public sealed class MethodPipeline
                 if (info.Slots.Count != call.In.Length || call.In.Length == 0) continue;
                 CallTarget target = _program.Resolve(info.Target);
                 if (!target.IsManaged || target.Helper != null || target.Forwarded) continue;
-                var integer = new HashSet<int>();
-                var floating = new HashSet<int>();
-                var exact = new HashSet<ArgSlot>();
-                bool unknown = false;
-                void Consider(MethodAbi abi)
+                // (What the candidates take is the same at every call of the target: worked out once.)
+                if (!_takenAt.TryGetValue(info.Target, out var positions))
                 {
-                    if (!abi.Known)
+                    var ints = new HashSet<int>();
+                    var floats = new HashSet<int>();
+                    var slotsTaken = new HashSet<ArgSlot>();
+                    bool unknown = false;
+                    void Consider(MethodAbi abi)
                     {
-                        unknown = true;
-                        return;
+                        if (!abi.Known)
+                        {
+                            unknown = true;
+                            return;
+                        }
+                        // (Where integer and floating-point registers are counted apart, the slots each parameter takes.)
+                        if (!fn.Regs.SharedPositions && ProgramAnalysis.SlotsFrom(abi, fn.Regs).Slots is { } taken) slotsTaken.UnionWith(taken);
+                        foreach (AbiParam p in abi.Params) (p.Pass == PassKind.Float ? floats : ints).Add(p.Position);
                     }
-                    // (Where integer and floating-point registers are counted apart, the slots each parameter takes.)
-                    if (!fn.Regs.SharedPositions && ProgramAnalysis.SlotsFrom(abi, fn.Regs).Slots is { } taken) exact.UnionWith(taken);
-                    foreach (AbiParam p in abi.Params) (p.Pass == PassKind.Float ? floating : integer).Add(p.Position);
+                    foreach (MethodDef m in target.Methods) Consider(_program.Abi.For(m, [], []));
+                    foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst));
+                    _takenAt[info.Target] = positions = (ints, floats, slotsTaken, unknown);
                 }
-                foreach (MethodDef m in target.Methods) Consider(_program.Abi.For(m, [], []));
-                foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst));
-                if (unknown) continue;
+                if (positions.Unknown) continue;
+                (HashSet<int> integer, HashSet<int> floating, HashSet<ArgSlot> exact) = (positions.Integer, positions.Floating, positions.Exact);
 
                 var inputs = new List<Node>(call.In.Length);
                 var slots = new List<ArgSlot>(call.In.Length);

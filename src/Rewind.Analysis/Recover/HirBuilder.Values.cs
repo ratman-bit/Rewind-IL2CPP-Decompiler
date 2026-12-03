@@ -144,6 +144,7 @@ public sealed partial class HirBuilder
             case Op.Select:
             {
                 if (TypeTestSelect(n) is { } typeTest) return typeTest;
+                if (!NoSharedGenerics && SharedArgumentSelect(n) is { } sharedArgument) return sharedArgument;
                 if (FlaggedTypeTestSelect(n) is { } flaggedTest) return flaggedTest;
                 HExpr a = Value(n.In[1]), b = Value(n.In[2]);
                 TypeSig? type = a.Type ?? b.Type;
@@ -300,6 +301,8 @@ public sealed partial class HirBuilder
 
     private Sem BinarySem(Node n)
     {
+        // Room for a T taken off the stack pointer, in fully shared code (see HirBuilder.Shared).
+        if (!NoSharedGenerics && n.Op == Op.Sub && AllocaSem(n) is { } room) return room;
         HBinaryOp op = n.Op switch
         {
             Op.Add => HBinaryOp.Add,
@@ -660,6 +663,22 @@ public sealed partial class HirBuilder
             _ => HCompareOp.LeUn,
         };
         if (TypeTestCompare(n) is { } typeTest) return typeTest;
+        // A runtime generic context tested for null: the runtime made it on first use (AArch64 code checks, and
+        // asks for it when it is not there yet). Once the code runs, it is there.
+        if (!NoLazyContexts && n.Op is Op.CmpEq or Op.CmpNe && n.In[1].IsConstValue(0) && n.In[0].Op == Op.Load && Eval(n.In[0]) is SRgctx)
+            return new SVal(new HConst(n.Op == Op.CmpNe, _bool));
+        // "sizeof(T) < sizeof(T) + 15": the guard against overflow before room for a T is taken off the stack
+        // (see AllocaType). No type is that large; it holds.
+        if (!NoSharedGenerics && n.Op == Op.CmpLtU && n.In[1] is { Op: Op.Add } plus && ReferenceEquals(plus.In[0], n.In[0]) && plus.In[1].IsConstValue(15) &&
+            SizeRead(n.In[0]) && SharedSizeOf(n.In[0]) != null)
+            return new SVal(new HConst(true, _bool));
+        // The top bit of a class's type flags, tested as the sign of the word: whether the type is a value type.
+        if (!NoSharedGenerics && n.Op is Op.CmpLtS or Op.CmpLeS && LoadAt(n.In[0], _p.Klass.ByvalArg + _ptr) && Eval(n.In[0]) is SValueTypeWord word &&
+            (n.Op == Op.CmpLtS ? n.In[1].IsConstValue(0) : n.In[1].IsConstValue(-1)))
+            return new SIsValueType(word.Type, true);
+        if (!NoSharedGenerics && n.Op is Op.CmpLtS or Op.CmpLeS && LoadAt(n.In[1], _p.Klass.ByvalArg + _ptr) && Eval(n.In[1]) is SValueTypeWord flipped &&
+            (n.Op == Op.CmpLtS ? n.In[0].IsConstValue(-1) : n.In[0].IsConstValue(0)))
+            return new SIsValueType(flipped.Type, false);
         // "x as T" of a struct T against zero, before the operands become numbers: taken as a number, a T that is
         // one number became that number - its field read out of the box, which is null where x is no T.
         if (n.Op is Op.CmpEq or Op.CmpNe && !NoBoxedTests)
@@ -1105,8 +1124,24 @@ public sealed partial class HirBuilder
     /// </summary>
     private AddressParts Decompose(Node address)
     {
+        // (The lists are kept for the next address: it is split thousands of times a method. One taken while an
+        // outer split still uses its own - the values of its terms are looked at - is made anew.)
+        List<(Node Node, long Scale)> terms = _spareTerms ?? [];
+        Stack<(Node Node, long Scale)> pending = _sparePending ?? new();
+        (_spareTerms, _sparePending) = (null, null);
+        AddressParts parts = Decompose(address, terms, pending);
+        terms.Clear();
+        pending.Clear();
+        (_spareTerms, _sparePending) = (terms, pending);
+        return parts;
+    }
+
+    private List<(Node Node, long Scale)>? _spareTerms;
+    private Stack<(Node Node, long Scale)>? _sparePending;
+
+    private AddressParts Decompose(Node address, List<(Node Node, long Scale)> terms, Stack<(Node Node, long Scale)> pending)
+    {
         long offset = 0;
-        var terms = new List<(Node Node, long Scale)>();
         void Term(Node n, long scale)
         {
             for (int i = 0; i < terms.Count; i++)
@@ -1118,7 +1153,6 @@ public sealed partial class HirBuilder
             terms.Add((n, scale));
         }
 
-        var pending = new Stack<(Node Node, long Scale)>();
         pending.Push((address, 1));
         int budget = 96;
         while (pending.Count > 0)
@@ -1352,6 +1386,10 @@ public sealed partial class HirBuilder
         int remaining = offset;
         for (int depth = 0; depth < 12; depth++)
         {
+            // An element of a fixed-size buffer past the first: the struct the compiler makes of "fixed int
+            // Data[7]" names only its first element, and the others are reached from it.
+            if (!NoFixedBuffers && remaining > 0 && IsFixedBuffer(type, out FieldSlot element) && FixedElement(current, type, element, remaining, size) is { } inBuffer)
+                return inBuffer;
             FieldSlot? found = _p.Layouts.FieldAt(type, remaining);
             if (found is not { } slot)
             {
@@ -1365,6 +1403,12 @@ public sealed partial class HirBuilder
                     return new PParts(covered, size) { Owner = current, OwnerType = type, Offset = remaining };
                 return new PUnknown($"no field at offset 0x{remaining:X} of {type.DisplayName}");
             }
+            // Bytes of a fixed-size buffer that other fields are laid over: the buffer's element (see FixedBufferAt).
+            if (!NoFixedBuffers && FixedBufferAt(type, remaining, Math.Max(size, 1)) is { } buffer && !(remaining == buffer.Offset && size == buffer.Size) &&
+                !ReferenceEquals(buffer.Field, slot.Field) && IsFixedBuffer(buffer.Type, out FieldSlot bufferElement) &&
+                FixedElement(new HField { Object = current, Field = buffer.Field, DeclaringType = type, Type = buffer.Type }, buffer.Type, bufferElement,
+                    remaining - buffer.Offset, size) is { } aliased)
+                return aliased;
             // A union: several fields share these bytes. The one of exactly this place and size is the one meant
             // (ULong0 for the first eight bytes of a v128, not Byte0 and its neighbours).
             if (size > 0 && !(slot.Offset == remaining && slot.Size == size) && _p.Layouts.FieldExactly(type, remaining, size) is { } exact)
@@ -1539,6 +1583,53 @@ public sealed partial class HirBuilder
         if (!layout.Known || layout.Fields.Length != 1 || layout.Fields[0].Field.Name != "FixedElementField" || layout.Fields[0].Offset != 0) return false;
         element = layout.Fields[0];
         return element.Size > 0;
+    }
+
+    /// <summary>
+    /// The fixed-size buffer of a struct that holds all of [offset, offset + size), if one does. Other fields may
+    /// lie over the same bytes - Fusion's "_16" and "FixedStorage@N" declare a public "fixed int Data[N]" and,
+    /// over it, private ints for each element after the first - and then the buffer is what is meant: the
+    /// others are names only the struct itself can use.
+    /// </summary>
+    private FieldSlot? FixedBufferAt(TypeSig type, int offset, int size)
+    {
+        if (!IsStructType(type)) return null;
+        foreach (FieldSlot slot in _p.Layouts.Of(type).Fields)
+            if (slot.Offset <= offset && offset + size <= slot.Offset + slot.Size && IsFixedBuffer(slot.Type, out FieldSlot element) && !IsStructType(element.Type))
+                return slot;
+        return null;
+    }
+
+    /// <summary>
+    /// Element <paramref name="k"/> of a fixed-size buffer: its first element, the one field the compiler's struct
+    /// has, for the first; the others reached from it ("*(&amp;buf.FixedElementField + k)", which is what C# makes of
+    /// "Data[k]").
+    /// </summary>
+    private HExpr FixedElementAt(HExpr buffer, TypeSig bufferType, FieldSlot element, int k)
+    {
+        var first = new HField { Object = buffer, Field = element.Field, DeclaringType = bufferType, Type = element.Type };
+        if (k == 0) return first;
+        TypeSig pointerType = _m.Sigs.ByRef(element.Type);
+        // (The offset as a native integer, as pointer arithmetic takes it.)
+        HExpr bytes = new HConv(HConvKind.I, new HConst(k * element.Size, _int)) { Type = _nint };
+        var pointer = new HBinary(HBinaryOp.Add, new HAddressOf(first) { Type = pointerType }, bytes) { Type = pointerType };
+        return new HDeref(pointer) { Type = element.Type };
+    }
+
+    /// <summary>
+    /// What lies at <paramref name="offset"/> of a fixed-size buffer, past its first element (see FieldPlace): one
+    /// element (or its low bytes), or several whole ones (see Leaves). Null for an access that starts inside an
+    /// element, or one of struct elements.
+    /// </summary>
+    private Place? FixedElement(HExpr buffer, TypeSig bufferType, FieldSlot element, int offset, int size)
+    {
+        int elementSize = element.Size;
+        if (elementSize <= 0 || IsStructType(element.Type) || offset % elementSize != 0) return null;
+        TypeLayout layout = _p.Layouts.Of(bufferType);
+        if (!layout.Known || offset >= layout.Size) return null;
+        if (size <= elementSize) return new PLocation(FixedElementAt(buffer, bufferType, element, offset / elementSize), element.Type);
+        if (offset + size > layout.Size) return null;
+        return PartsPlace(buffer, bufferType, offset, size);
     }
 
     /// <summary>
@@ -1866,6 +1957,9 @@ public sealed partial class HirBuilder
                 int lengthOffset = _header + _ptr;      // { klass, monitor, bounds, max_length, elements... }
                 int dataOffset = lengthOffset + _ptr;
                 if (a.Index == null && a.Offset == lengthOffset) return new PArrayLength(e);
+                // An element of an array of T reached with T's size as read at run time (fully shared code).
+                if (!NoSharedGenerics && a.Offset == dataOffset && SharedElementIndex(a, array.ElementType) is { } sharedIndex)
+                    return new PLocation(new HElement { Array = e, Index = IndexValue(sharedIndex, 0), Type = array.ElementType }, array.ElementType);
                 var (elementSize, _, known) = _p.Layouts.SizeOf(array.ElementType);
                 if (!known || elementSize <= 0) return new PUnknown("array element size unknown");
                 if (a.Index == null && a.Offset < dataOffset) return new PInternal("array header");
@@ -1993,6 +2087,20 @@ public sealed partial class HirBuilder
                 return new SVTable(e.Object, e.Slot, a.Offset != 0) { Interface = e.Interface };
             case SKlass k when a.Index == null && a.Offset == _p.Klass.TypeHierarchyDepth:
                 return new SDepth(k.Type, null);
+            // What fully shared code reads of a type it does not know (see SSizeOf): how many bytes a value takes,
+            // as a class gives it (stack_slot_size) and as an array class gives it for its elements
+            // (element_size); and the flags of the class's own type, whose top bit says "value type".
+            case SKlass k when !NoSharedGenerics && a.Index == null && n.Type == VT.I32 && _p.Klass.StackSlotSize >= 0 && a.Offset == _p.Klass.StackSlotSize:
+                return new SSizeOf(k.Type);
+            case SKlass { Type: SzArraySig array } when !NoSharedGenerics && a.Index == null && n.Type == VT.I32 && a.Offset == _p.Klass.ElementSize:
+                return new SSizeOf(array.ElementType);
+            case SObjKlass o when !NoSharedGenerics && a.Index == null && n.Type == VT.I32 && a.Offset == _p.Klass.ElementSize &&
+                                  Peek(o.Object) is SVal { Type: SzArraySig array }:
+                return new SSizeOf(array.ElementType);
+            case SKlass k when !NoSharedGenerics && a.Index == null && n.Type == VT.I32 && a.Offset == _p.Klass.ByvalArg + _ptr:
+                return new SValueTypeWord(k.Type);
+            case SKlass { Type.Definition.Fields.Length: > 0 } k when !NoSharedGenerics && a.Index == null && n.Type == VT.I64 && a.Offset == _p.Klass.Fields:
+                return new SClassField(k.Type, 0);
             case SObjKlass o when a.Index == null && a.Offset == _p.Klass.TypeHierarchyDepth:
                 return new SDepth(null, o.Object);
             case SObjKlass o when a.Index == null && a.Offset == _p.Klass.TypeHierarchy:
@@ -2222,6 +2330,7 @@ public sealed partial class HirBuilder
     {
         if (_spillLoads.TryGetValue(n, out int parked)) return new SFrame(parked);
         if (_refLoads.TryGetValue(n, out Node? reference)) return Eval(reference);
+        if (!NoSharedGenerics && AllocaLoad(n) is { } belowRoom) return belowRoom;
         // The catch object is Il2CppExceptionWrapper&: its first field is the managed exception. (Reading the
         // reference itself out of the catch object slot stands for the same thing: it is only read through.)
         int region = -1;
@@ -2409,6 +2518,11 @@ public sealed partial class HirBuilder
         if (_spillStores.Contains(n)) return; // a parked stack address (see PlanAddressSpills)
         if (_caughtStores.Contains(n)) return; // the catch object (see PlanCaughtSlots)
         Node valueNode = n.In[1];
+        // An argument of fully shared code put on the stack (its home area, or a slot of the function's own), so
+        // that where it is can be taken when the type is a reference type (see SharedArgumentSelect): the
+        // argument stays where it is.
+        if (!NoSharedGenerics && (IsFrameAddress(n.In[0], out _) || IsHomeAddress(n.In[0])) && valueNode.Op == Op.Param && Peek(valueNode) is SSharedArg) return;
+        if (!NoSharedGenerics && AllocaStore(n)) return;
         int size = valueNode.Type.Bytes();
         // A class written to stack memory is the header of a value boxed in place. Where that memory is a typed
         // struct, the struct is another lifetime of the same bytes.
@@ -2719,6 +2833,13 @@ public sealed partial class HirBuilder
 
     private Sem AddSem(Node n)
     {
+        if (!NoSharedGenerics && n.In[1].IsConst && AllocaShaped(n.In[0]) && Eval(n.In[0]) is SAlloca room) return new SAlloca(room.Type, room.At, room.Offset + IrBuilder.SImm(n.In[1]));
+        if (!NoSharedGenerics && n.In[1].IsConstValue(15) && SizeRead(n.In[0]) && SharedSizeOf(n.In[0]) is { } rounded) return new SRoundingSize(rounded);
+        if (!NoSharedGenerics && n.In[1].IsConst && FieldRecordShaped(n.In[0]) && Eval(n.In[0]) is SClassField field && IrBuilder.SImm(n.In[1]) % _p.Klass.FieldInfoSize == 0)
+        {
+            int index = field.Index + (int)(IrBuilder.SImm(n.In[1]) / _p.Klass.FieldInfoSize);
+            if (index >= 0 && index < field.Owner.Definition!.Fields.Length) return new SClassField(field.Owner, index);
+        }
         AddressParts a = Decompose(n);
         if (a.Base != null && a.Scale >= 0)
         {

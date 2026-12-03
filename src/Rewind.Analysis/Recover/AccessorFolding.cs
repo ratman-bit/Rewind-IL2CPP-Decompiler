@@ -13,21 +13,30 @@ public sealed class AccessorIndex(ProgramAnalysis program)
     private MethodPipeline? _pipeline;
     private bool _busy;
 
+    // What Body gave for a method before (RecoveryCache.AccessorBodies), for every thread. A method of a class is
+    // a candidate for every one of its fields of the type it returns (or takes), and was recovered anew for each
+    // of them, on each thread; it is recovered the same way each time (always here, with no accessor to be asked
+    // for, like every recovery kept for all threads), and what comes out is only looked at.
+
     private HMethod? Body(MethodDef method, MethodInst? inst)
     {
         // Accessors are a handful of instructions (a static one first makes sure its class is initialized);
         // anything longer is not one.
         if (program.Code.Get(inst?.Address ?? method.Address) is not { Instructions: <= 32 }) return null;
+        var bodies = program.KeptForAccessors.AccessorBodies;
+        if (bodies.TryGetValue((method, inst), out HMethod? known)) return known;
         _pipeline ??= new MethodPipeline(program, forAccessors: true);
+        HMethod? body;
         try
         {
             HMethod h = inst != null ? _pipeline.Recover(inst) : _pipeline.Recover(method);
-            return h.Problems.Count == 0 && h.Blocks.Count == 1 ? h : null;
+            body = h.Problems.Count == 0 && h.Blocks.Count == 1 ? h : null;
         }
         catch (Exception)
         {
-            return null;
+            body = null;
         }
+        return bodies.GetOrAdd((method, inst), body);
     }
 
     /// <summary>

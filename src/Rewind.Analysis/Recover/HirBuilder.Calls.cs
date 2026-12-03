@@ -2438,6 +2438,40 @@ public sealed partial class HirBuilder
         return true;
     }
 
+    /// <summary>Whether an object is known not to be null in a block: a test for null leads there only on its other way.</summary>
+    private bool KnownNotNull(Node obj, Block? at)
+    {
+        if (at == null || _cfg == null || !_cfg.IsReachable(at)) return false;
+        foreach (var (checkedObject, _, next, _) in _l.Normalization.NullChecks)
+            if (ReferenceEquals(checkedObject, obj) && next != null && _cfg.IsReachable(next) && _cfg.Dominates(next, at)) return true;
+        Block child = at;
+        for (int guard = 0; guard < 64 && _cfg.ImmediateDominator(child) is { } p && !ReferenceEquals(p, child); guard++, child = p)
+        {
+            if (p.Terminator is not { Op: Op.Branch } branch || p.Succs.Count != 2 || ReferenceEquals(p.Succs[0], p.Succs[1])) continue;
+            if (branch.In[0] is not { Op: Op.CmpEq or Op.CmpNe } test || !test.In[1].IsConstValue(0) || !ReferenceEquals(test.In[0], obj)) continue;
+            Block notNull = test.Op == Op.CmpEq ? p.Succs[1] : p.Succs[0];
+            if (notNull.Preds.Count == 1 && _cfg.Dominates(notNull, at)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Whether the next call after this one in its block, with nothing stored between, unboxes the same object.</summary>
+    private bool UnboxedNext(Node call, Node obj)
+    {
+        if (call.Block is not { } block) return false;
+        for (int i = block.Nodes.IndexOf(call) + 1; i > 0 && i < block.Nodes.Count; i++)
+        {
+            Node n = block.Nodes[i];
+            if (n.Dead) continue;
+            if (n.Op == Op.Store) return false;
+            if (n.Op is not (Op.Call or Op.TailCall)) continue;
+            return n.Aux is CallInfo { Indirect: false, Intrinsic: null } info && _p.Helpers.KindAt(info.Target) == HelperKind.Unbox &&
+                   IntAt(n, 0) is { } again && ReferenceEquals(again, obj);
+        }
+        return false;
+    }
+
+    private static readonly bool NoUnusedUnboxes = Environment.GetEnvironmentVariable("REWIND_NO_UNUSED_UNBOXES") != null;
     private static readonly bool NoPInvokeChoices = Environment.GetEnvironmentVariable("REWIND_NO_PINVOKE_CHOICES") != null;
     private static readonly bool NoPInvokeStubs = Environment.GetEnvironmentVariable("REWIND_NO_PINVOKE_STUBS") != null;
     private static readonly bool NoThreadStatics = Environment.GetEnvironmentVariable("REWIND_NO_THREAD_STATICS") != null;
@@ -2848,6 +2882,19 @@ public sealed partial class HirBuilder
                 return;
             }
             case HelperKind.Unbox:
+                // (Its result not used: the runtime's Unbox only computes where the value lies in the box - clang
+                // keeps the call because it cannot see that. Nothing happens.)
+                // (The codegen's UnBox checks the object for null first: dropped only where it cannot be null, or where
+                // the next thing done is to unbox it again - which checks the same.)
+                if (a0 != null && result == null && !tail && !NoUnusedUnboxes && (KnownNotNull(a0, call.Block) || UnboxedNext(call, a0))) return;
+                // Otherwise its checks are what is left of "(T)obj" whose value was not used (each of its fields set
+                // anew): the unboxing, as a statement, with the type the code checked the object for.
+                if (a0 != null && result == null && !tail && !NoUnusedUnboxes && _castTypes.TryGetValue(a0, out List<TypeSig>? checkedAs) &&
+                    checkedAs is [{ IsValueType: true } unboxedType] && unboxedType is not GenericParamSig)
+                {
+                    Emit(new HEval(new HTypeExpr(HTypeOp.UnboxAny, unboxedType, Value(a0)) { Type = unboxedType }), call.Addr);
+                    return;
+                }
                 if (a0 == null || result == null) break;
                 _sem[result] = new SUnboxed(a0);
                 return;

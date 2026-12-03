@@ -692,6 +692,7 @@ public sealed class MethodPipeline
         UnsetLocals.Run(result);
         FlagMarkers(result);
         CatchBodies.Run(result);
+        FloatBitMoves.Run(result, _program.Model);
         return result;
     }
 
@@ -1156,6 +1157,7 @@ public sealed class MethodPipeline
         if (LateMoves.Run(result)) StructConstruction.Run(result);
         for (int round = 0; round < 4 && ShiftedTests.Run(result); round++) { }
         SwitchRanges.Run(result);
+        FloatBitMoves.Run(result, _program.Model);
         lostUsed = new HashSet<(int Region, int Variable)>(builder.LostRegistersUsed);
         return result;
     }
@@ -1490,9 +1492,29 @@ public sealed class MethodPipeline
         return _methodRecordSlots[address] = unknown ? null : slots;
     }
 
+    private static readonly bool NoUnwrittenStackArguments = Environment.GetEnvironmentVariable("REWIND_NO_UNWRITTEN_STACK_ARGUMENTS") != null;
+
     private bool TrimCallArguments(Function fn)
     {
         bool changed = false;
+        // Win64: a callee owns the stack argument slots it is given (it may use them as scratch), so the caller
+        // writes each stack argument after its previous call. Slots read on speculation for a call whose target is
+        // not known yet (a virtual call, say), that nothing wrote since the call before (CallInfo.StoredStackSlots),
+        // hold no argument of this one - only what a stack slot that shares the place held before. (A jump to another
+        // function hands it the caller's own stack arguments where they are, written by nobody here.)
+        if (!NoUnwrittenStackArguments && fn.Regs.SharedPositions)
+            foreach (Block b in fn.Blocks)
+                foreach (Node call in b.Nodes)
+                {
+                    if (call.Dead || call.Op is not Op.Call || call.Aux is not CallInfo { Intrinsic: null, StoredStackSlots: >= 0 } info ||
+                        info.Slots.Count != call.In.Length)
+                        continue;
+                    var kept = Enumerable.Range(0, call.In.Length).Where(i => info.Slots[i].Kind != ArgSlotKind.Stack || info.Slots[i].Index < info.StoredStackSlots).ToList();
+                    if (kept.Count == call.In.Length) continue;
+                    call.In = kept.Select(i => call.In[i]).ToArray();
+                    info.Slots = kept.Select(i => info.Slots[i]).ToList();
+                    changed = true;
+                }
         foreach (Block b in fn.Blocks)
             foreach (Node call in b.Nodes)
             {

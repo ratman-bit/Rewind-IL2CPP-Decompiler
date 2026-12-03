@@ -27,6 +27,7 @@ public sealed partial class A64Lifter
     private static readonly bool NoNestedHandlerEntries = Environment.GetEnvironmentVariable("REWIND_NO_NESTED_HANDLER_ENTRIES") != null;
     private static readonly bool NoLateTryStarts = Environment.GetEnvironmentVariable("REWIND_NO_LATE_TRY_STARTS") != null;
     private static readonly bool NoPadCopies = Environment.GetEnvironmentVariable("REWIND_NO_PAD_COPIES") != null;
+    private static readonly bool NoEnclosingRegions = Environment.GetEnvironmentVariable("REWIND_NO_ENCLOSING_REGIONS") != null;
     private static readonly bool EhDebug = Environment.GetEnvironmentVariable("REWIND_EH_DEBUG") != null;
     /// <summary>Addresses where a try statement begins inside what would be one block: blocks are cut there (see Lift).</summary>
     private readonly HashSet<ulong> _lateStarts = [], _newStarts = [];
@@ -359,6 +360,27 @@ public sealed partial class A64Lifter
         var protectedCalls = new List<Block>[count];
         for (int t = 0; t < count; t++)
             protectedCalls[t] = callRegions.Where(kv => kv.Value.Contains(t)).Select(kv => kv.Key).ToList();
+        // A catch whose own code (the class test, the rethrow when it fails) another region protects, where that
+        // region also protects calls of the function's own code: the try statement of the catch stands inside the
+        // other region's. What the inner one protects reaches the outer handler too - by the rethrow - so the outer
+        // region holds it all; clang lists those calls under the inner pad alone. (Where the other region protects
+        // nothing outside the catch, it is a try statement inside the catch, which is not taken apart.)
+        if (!NoEnclosingRegions)
+            for (int round = 0; round < 4; round++)
+            {
+                bool grew = false;
+                foreach (var (handler, region) in handlerCalls)
+                {
+                    if (handler == region || protectedCalls[region].Count == 0) continue;
+                    foreach (Block b in protectedCalls[handler])
+                        if (!protectedCalls[region].Contains(b))
+                        {
+                            protectedCalls[region].Add(b);
+                            grew = true;
+                        }
+                }
+                if (!grew) break;
+            }
 
         // Control flow of the function's own code, with the exceptional edges from protected calls to where
         // their handler continues.

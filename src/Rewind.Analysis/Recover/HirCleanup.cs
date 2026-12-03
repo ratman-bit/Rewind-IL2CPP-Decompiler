@@ -1,4 +1,6 @@
 using Rewind.Analysis.Hir;
+using Rewind.Model;
+using Rewind.Runtime;
 
 namespace Rewind.Analysis.Recover;
 
@@ -133,6 +135,95 @@ public static class HirCleanup
     /// at their start (the handler only by an exception), and every other way out of a block leads to the same
     /// scope or to an enclosing one. Null when they do; otherwise what is wrong.
     /// </summary>
+    private static readonly bool NoConstantLocals = Environment.GetEnvironmentVariable("REWIND_NO_CONSTANT_LOCALS") != null;
+
+    /// <summary>
+    /// A local given one number, once, before every place that reads it: the reads are that number, and a test of
+    /// two numbers goes one way. IL2CPP's way out of a try statement is such a local ("leave to target 6"), and
+    /// with the handler's own ways in folded into the finally block, only the ordinary one is left: the dispatch
+    /// on it has one way that is taken - the others, never taken, can hold values of any type in that number's
+    /// place. True when something was replaced (unreachable blocks are then left to RemoveUnreachable).
+    /// </summary>
+    private static bool ConstantLocals(HMethod method)
+    {
+        var assigned = new Dictionary<HVar, (HBlock Block, int Index, HConst Value)?>();
+        var excluded = new HashSet<HVar>();
+        foreach (HTryRegion r in method.TryRegions.Values) excluded.Add(r.Exception);
+        foreach (HBlock block in method.Blocks)
+            for (int i = 0; i < block.Statements.Count; i++)
+            {
+                HStmt s = block.Statements[i];
+                if (s is HAssign { Target: HLocal { Variable: var v }, Value: var value })
+                {
+                    if (assigned.ContainsKey(v) || value is not HConst { Value: int or long or bool } constant || !PlainNumber(v.Type)) assigned[v] = null;
+                    else assigned[v] = (block, i, constant);
+                }
+                // (Written other than by assignment: through its address, as the object of a call, field by field.)
+                FinallyFolding.Visit(s, x =>
+                {
+                    if (x is HAddressOf { Target: HLocal { Variable: var taken } }) excluded.Add(taken);
+                    else if (x is HCall { This: HLocal { Variable: var receiver } }) excluded.Add(receiver);
+                    else if (x is HField { Object: HLocal { Variable: var owner } }) excluded.Add(owner);
+                });
+            }
+        var candidates = assigned.Where(kv => kv.Value != null && !excluded.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value!.Value);
+        if (candidates.Count == 0) return false;
+        Dictionary<HBlock, HashSet<HBlock>>? dominators = null;
+        bool changed = false;
+        foreach (var (v, (home, at, constant)) in candidates)
+        {
+            // Every read comes after the assignment: later in its block, or in a block it dominates.
+            bool before = false, read = false;
+            foreach (HBlock block in method.Blocks)
+                for (int i = 0; i < block.Statements.Count && !before; i++)
+                {
+                    if (ReferenceEquals(block, home) && i == at) continue;
+                    if (!ConstructorFolding.Mentions(block.Statements[i], v)) continue;
+                    read = true;
+                    if (ReferenceEquals(block, home)) before = i < at;
+                    else before = !(dominators ??= ConstructorFolding.DominatorsOf(method)).TryGetValue(block, out HashSet<HBlock>? doms) || !doms.Contains(home);
+                }
+            if (before || !read) continue;
+            foreach (HBlock block in method.Blocks)
+                for (int i = 0; i < block.Statements.Count; i++)
+                {
+                    if (ReferenceEquals(block, home) && i == at) continue;
+                    EnumeratorLoops.Rewrite(block.Statements[i], x =>
+                        x is HLocal { Variable: var l } && ReferenceEquals(l, v) ? new HConst(constant.Value, constant.Type ?? l.Type) : null);
+                    if (block.Statements[i] is HBranch { Condition: HCompare { Left: HConst left, Right: HConst right } compare } branch &&
+                        Decide(compare.Op, left.Value, right.Value) is bool taken)
+                    {
+                        block.Statements[i] = new HJump(taken ? branch.WhenTrue : branch.WhenFalse) { Address = branch.Address };
+                    }
+                }
+            changed = true;
+        }
+        return changed;
+    }
+
+    /// <summary>A number or bool C# keeps in the local itself (not nint, not a struct whose methods write it).</summary>
+    private static bool PlainNumber(TypeSig? type) => type is PrimitiveSig
+    {
+        Element: Il2CppTypeEnum.Boolean or Il2CppTypeEnum.I1 or Il2CppTypeEnum.U1 or Il2CppTypeEnum.I2 or Il2CppTypeEnum.U2 or Il2CppTypeEnum.Char or
+            Il2CppTypeEnum.I4 or Il2CppTypeEnum.U4 or Il2CppTypeEnum.I8 or Il2CppTypeEnum.U8,
+    };
+
+    private static bool? Decide(HCompareOp op, object? left, object? right)
+    {
+        long? Number(object? o) => o switch { int i => i, long l => l, bool b => b ? 1 : 0, _ => null };
+        if (Number(left) is not long a || Number(right) is not long b) return null;
+        return op switch
+        {
+            HCompareOp.Eq => a == b,
+            HCompareOp.Ne => a != b,
+            HCompareOp.Lt => a < b,
+            HCompareOp.Le => a <= b,
+            HCompareOp.Gt => a > b,
+            HCompareOp.Ge => a >= b,
+            _ => null,
+        };
+    }
+
     public static string? CheckTryRegions(HMethod method)
     {
         foreach (HBlock b in method.Blocks)
@@ -163,6 +254,7 @@ public static class HirCleanup
 
     public static void Run(HMethod method)
     {
+        if (!NoConstantLocals && ConstantLocals(method)) RemoveUnreachable(method);
         for (int round = 0; round < 6 && Simplify(method); round++) { }
         RemoveUnreachable(method);
         bool changed = true;

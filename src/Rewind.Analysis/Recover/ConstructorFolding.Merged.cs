@@ -209,6 +209,8 @@ internal static partial class ConstructorFolding
         return found;
     }
 
+    internal static Dictionary<HBlock, HashSet<HBlock>> DominatorsOf(HMethod method) => Dominators(method);
+
     /// <summary>For each block, the blocks every way to it from the method's start (or a handler's) goes through, itself included.</summary>
     private static Dictionary<HBlock, HashSet<HBlock>> Dominators(HMethod method)
     {

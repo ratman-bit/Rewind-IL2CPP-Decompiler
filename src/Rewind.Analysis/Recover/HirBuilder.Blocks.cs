@@ -293,12 +293,46 @@ public sealed partial class HirBuilder
     private bool TryEmitCopy(Node toAddress, Node fromAddress, int size, ulong address, bool quiet)
     {
         Place? to = BlockPlace(toAddress, size, null), from = BlockPlace(fromAddress, size, null);
+        // (Untyped stack memory copied to or from a pointer that says what it points at: that struct.)
+        if (!NoRawStructCopies && from == null && RawPointer(toAddress) is { Type: PointerSig { ElementType: var pointee } } && CopiesWhole(pointee, size))
+            from = BlockPlace(fromAddress, size, pointee);
+        else if (!NoRawStructCopies && to == null && RawPointer(fromAddress) is { Type: PointerSig { ElementType: var pointee2 } } && CopiesWhole(pointee2, size))
+            to = BlockPlace(toAddress, size, pointee2);
         if (to == null && from is PLocation { Type: var known } && CopiesWhole(known, size)) to = BlockPlace(toAddress, size, known);
         else if (from == null && to is PLocation { Type: var known2 } && CopiesWhole(known2, size)) from = BlockPlace(fromAddress, size, known2);
+        if (Environment.GetEnvironmentVariable("REWIND_COPY_DEBUG") != null)
+            Console.Error.WriteLine($"[copy {size}] to {Describe(to)} ({to?.GetType().Name}; raw {RawPointer(toAddress)?.Type?.ShortName}) from {Describe(from)} ({from?.GetType().Name}; raw {RawPointer(fromAddress)?.Type?.ShortName}; sem {Eval(fromAddress).GetType().Name}/{(Eval(fromAddress) as SVal)?.Type?.ShortName})");
+        // A struct copied whole to or from raw memory - a native buffer reached through a pointer: the struct read or
+        // written through the pointer ("*(TypeInfo*)(buffer + i * 104) = typeInfo").
+        if (!NoRawStructCopies && from is PLocation { Type: var copied } whole && RawSide(to) && CopiesWhole(copied, size) && IsStructType(copied) &&
+            RawPointer(toAddress) is { } destination)
+        {
+            Emit(new HAssign(new HDeref(destination) { Type = copied }, whole.Location), address);
+            return true;
+        }
+        if (!NoRawStructCopies && to is PLocation { Type: var filled } target0 && RawSide(from) && CopiesWhole(filled, size) && IsStructType(filled) &&
+            RawPointer(fromAddress) is { } source0)
+        {
+            Emit(new HAssign(target0.Location, new HDeref(source0) { Type = filled }), address);
+            return true;
+        }
         if (to == null || from == null)
         {
             if (!quiet) _h.Notes.Add($"copy of {size} bytes of stack memory of unknown type ({Describe(to)} from {Describe(from)})");
             return false;
+        }
+        // (All of a struct, seen as the run of its fields from its first byte - through a pointer to it - is the struct.)
+        if (!NoRawStructCopies && to is PParts { Owner: { } wholeTo, OwnerType: { } toOwner, Offset: 0 } && from is PLocation { Type: var fromWhole } sourceWhole &&
+            fromWhole.Key == toOwner.Key && CopiesWhole(fromWhole, size) && _p.Layouts.SizeOf(toOwner).Size == size)
+        {
+            Emit(new HAssign(wholeTo, sourceWhole.Location), address);
+            return true;
+        }
+        if (!NoRawStructCopies && from is PParts { Owner: { } wholeFrom, OwnerType: { } fromOwner, Offset: 0 } && to is PLocation { Type: var toWhole } targetWhole &&
+            toWhole.Key == fromOwner.Key && CopiesWhole(toWhole, size) && _p.Layouts.SizeOf(fromOwner).Size == size)
+        {
+            Emit(new HAssign(targetWhole.Location, wholeFrom), address);
+            return true;
         }
         if (to is PLocation d && from is PLocation s && _p.Layouts.SizeOf(d.Type).Size == size && _p.Layouts.SizeOf(s.Type).Size == size)
         {
@@ -332,6 +366,28 @@ public sealed partial class HirBuilder
         NoteFrameMisfit(toAddress);
         NoteFrameMisfit(fromAddress);
         return false;
+    }
+
+    private static readonly bool NoRawStructCopies = Environment.GetEnvironmentVariable("REWIND_NO_RAW_STRUCT_COPIES") != null;
+
+    /// <summary>
+    /// The place found for the raw side of a copy: nothing, or the first number read through the pointer - never a
+    /// struct or a run of its fields (that is a typed object, not raw memory).
+    /// </summary>
+    private bool RawSide(Place? place) => place is null or PUnknown { } and not PChunk || place is PLocation { Type: PrimitiveSig or PointerSig };
+
+    /// <summary>
+    /// An address that is a raw pointer - an unmanaged pointer or a native-sized integer worked out from one, no
+    /// object, no stack memory - as an expression; null for anything else.
+    /// </summary>
+    private HExpr? RawPointer(Node address)
+    {
+        Sem s = Eval(address);
+        if (s is not SVal { Expr: var e } || e.Type is not (PointerSig or PrimitiveSig { Element: Rewind.Runtime.Il2CppTypeEnum.I or Rewind.Runtime.Il2CppTypeEnum.U })) return null;
+        // (Nothing in it that is the stack or a managed object: then it is not raw memory.)
+        bool managed = false;
+        FinallyFolding.Visit(new HEval(e), x => managed |= x is HOpaque { Text: "frame" } or HAddressOf || (x.Type != null && IsReference(x.Type) && x is not HField));
+        return managed ? null : e;
     }
 
     // ---- structs copied piece by piece ---------------------------------------------------------------------------

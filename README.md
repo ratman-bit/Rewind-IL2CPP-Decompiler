@@ -245,12 +245,12 @@ gap marked.
 
 | Unity version | Metadata | Method addresses against debug symbols | Complete bodies, the project's own assembly | Complete bodies, whole game |
 | --- | --- | --- | --- | --- |
-| 2020.3.49f1 | v27.1 | 106,376 of 106,376 | 508 of 514 (98.8%) | 92,925 of 95,857 (96.9%) |
-| 2021.3.45f2 | v31 | 117,312 of 117,312 | 506 of 514 (98.4%) | 101,524 of 105,241 (96.5%) |
-| 2022.3.62f3 | v31.1 | 125,112 of 125,112 | 508 of 516 (98.4%) | 108,813 of 112,687 (96.6%) |
-| 6000.0.85f2 | v31.1 | 136,870 of 136,870 | 506 of 514 (98.4%) | 118,171 of 123,449 (95.7%) |
-| 6000.2.9f1 | v31.1 | 138,340 of 138,340 | 508 of 516 (98.4%) | 119,470 of 124,794 (95.7%) |
-| 6000.3.12f1 | v39 | 146,603 of 146,603 | 508 of 516 (98.4%) | 126,417 of 132,027 (95.8%) |
+| 2020.3.49f1 | v27.1 | 106,376 of 106,376 | 508 of 514 (98.8%) | 92,947 of 95,857 (97.0%) |
+| 2021.3.45f2 | v31 | 117,312 of 117,312 | 506 of 514 (98.4%) | 101,554 of 105,241 (96.5%) |
+| 2022.3.62f3 | v31.1 | 125,112 of 125,112 | 508 of 516 (98.4%) | 108,849 of 112,687 (96.6%) |
+| 6000.0.85f2 | v31.1 | 136,870 of 136,870 | 506 of 514 (98.4%) | 118,210 of 123,449 (95.8%) |
+| 6000.2.9f1 | v31.1 | 138,340 of 138,340 | 508 of 516 (98.4%) | 119,511 of 124,794 (95.8%) |
+| 6000.3.12f1 | v39 | 146,603 of 146,603 | 508 of 516 (98.4%) | 126,462 of 132,027 (95.8%) |
 
 The whole game includes Unity's and .NET's own class libraries, which is most of the code.
 
@@ -273,9 +273,9 @@ limit. The rest are real differences: exception handling, generic code, async me
 string methods.
 
 Without a library for its own version, a game is read with whichever other library recognizes most of its
-runtime. Taking each game's own library away left 77.2% of the 2020.3.49f1 game complete instead of 96.9%,
-and 94.8% instead of 96.6% for 2022.3.62f3. For 2021.3.45f2 it made little difference (96.3% instead of
-96.5%), and for the three Unity 6 versions next to none (10 methods at most).
+runtime. Taking each game's own library away left 77.2% of the 2020.3.49f1 game complete instead of 97.0%,
+and 94.9% instead of 96.6% for 2022.3.62f3. For 2021.3.45f2 it made little difference (96.3% instead of
+96.5%), and for the three Unity 6 versions next to none (13 methods at most).
 
 ### Android (ARM64)
 
@@ -289,7 +289,7 @@ two libraries, applied to the other version's build, made no wrong identificatio
 | What was checked | Android ARM64 | The same project for Windows x64 |
 | --- | --- | --- |
 | Complete bodies, the project's own assembly | 503 of 516 (97.5%) | 508 of 516 (98.4%) |
-| Complete bodies, whole game | 125,510 of 130,615 (96.1%) | 126,417 of 132,027 (95.8%) |
+| Complete bodies, whole game | 125,521 of 130,615 (96.1%) | 126,462 of 132,027 (95.8%) |
 | Behavior check: comparable methods that behave exactly like the original | 164 of 179 | 165 of 179 |
 
 Most of what is left on ARM64 the x64 build has as well (fully shared generic code, code inlined from other
@@ -340,7 +340,7 @@ value of their own.
   through the runtime (invokers, constrained calls).
   Where the shared code doesn't say which instantiation a call is to, the call is marked as a gap.
 - `try`/`catch`/`finally` blocks are rebuilt, but not always. A `catch` with a `when` filter, a `try` inside
-  a `catch` on ARM64, and handlers whose end can't be found are flagged. A value kept in a register across a
+  the code of a `catch`, and handlers whose end can't be found are flagged. A value kept in a register across a
   caught exception is read as it was when the exception was raised: the register is copied to a variable as it
   changes in the `try` block, and the `catch` block reads the variable.
 - Structs copied in 8- or 16-byte pieces, and structs kept on the stack, often aren't resolved to their

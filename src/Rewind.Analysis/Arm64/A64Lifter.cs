@@ -958,6 +958,14 @@ public sealed partial class A64Lifter : IMachineLifter
                 return true;
             case BlockEnd.TailCall:
             case BlockEnd.IndirectTailCall:
+                // A catch ended by jumping to __cxa_end_catch as the function returns: the runtime's call, then
+                // the return (only a function that gives nothing back can end so).
+                if (EndsCatchByTailCall(ins))
+                {
+                    Clobber();
+                    _b.Raw(Op.Return, VT.None, ReturnValues());
+                    return true;
+                }
                 EmitCall(ins, tail: true, noReturn: false);
                 return true;
             case BlockEnd.NoReturnCall:

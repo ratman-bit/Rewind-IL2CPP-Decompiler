@@ -92,6 +92,98 @@ public sealed partial class A64Lifter
         return false;
     }
 
+    private static readonly bool NoTailEndCatch = Environment.GetEnvironmentVariable("REWIND_NO_TAIL_END_CATCH") != null;
+    private static readonly bool NoFixedClauseRegisters = Environment.GetEnvironmentVariable("REWIND_NO_FIXED_CLAUSE_REGISTERS") != null;
+
+    /// <summary>
+    /// Registers whose value is a known constant where each block begins (landing pads included: a pad begins with
+    /// what the registers held at the calls that unwind to it, the clause number in x1 and the scratch registers
+    /// unknown). Constants come from moves of an immediate and copies of known registers; anything else, and what
+    /// the ways in disagree on, is unknown.
+    /// </summary>
+    private Dictionary<Block, Dictionary<byte, long>> KnownConstants(ItaniumExceptionTable table, List<ulong> pads, long[] padSelector,
+        Dictionary<Block, A64Block> rawOf, Dictionary<ulong, Block> blockAt)
+    {
+        var entry = new Dictionary<Block, Dictionary<byte, long>>();
+        var selectorOf = new Dictionary<Block, long>();
+        for (int i = 0; i < pads.Count; i++)
+            if (blockAt.TryGetValue(pads[i], out Block? p)) selectorOf[p] = padSelector[i];
+        Block? PadOf(ulong address)
+        {
+            foreach (CallSite site in table.CallSites)
+                if (address >= site.Start && address < site.End)
+                    return site.LandingPad != 0 && blockAt.TryGetValue(CanonicalPad(site.LandingPad), out Block? pad) ? pad : null;
+            return null;
+        }
+        var work = new Queue<Block>();
+        void Merge(Block target, Dictionary<byte, long> incoming)
+        {
+            if (!entry.TryGetValue(target, out Dictionary<byte, long>? current))
+            {
+                entry[target] = new Dictionary<byte, long>(incoming);
+                work.Enqueue(target);
+                return;
+            }
+            bool changed = false;
+            foreach (var (r, v) in current.ToList())
+                if (!incoming.TryGetValue(r, out long w) || w != v)
+                {
+                    current.Remove(r);
+                    changed = true;
+                }
+            if (changed) work.Enqueue(target);
+        }
+        if (!blockAt.TryGetValue(_fn.Address, out Block? start)) return entry;
+        entry[start] = [];
+        work.Enqueue(start);
+        for (int guard = 0; work.Count > 0 && guard < 20000; guard++)
+        {
+            Block b = work.Dequeue();
+            if (!rawOf.TryGetValue(b, out A64Block? raw)) continue;
+            var state = new Dictionary<byte, long>(entry[b]);
+            foreach (A64Instruction ins in raw.Instructions)
+            {
+                if (ins.IsCall && PadOf(ins.Address) is { } pad && selectorOf.TryGetValue(pad, out long selector))
+                {
+                    var atPad = new Dictionary<byte, long>(state);
+                    for (byte r = 0; r <= 18; r++) atPad.Remove(r);
+                    atPad.Remove(30);
+                    atPad[1] = selector;
+                    Merge(pad, atPad);
+                }
+                StepConstants(state, ins);
+            }
+            foreach (Block s in b.Succs) Merge(s, state);
+        }
+        return entry;
+    }
+
+    /// <summary>What an instruction does to the registers known to hold constants.</summary>
+    private static void StepConstants(Dictionary<byte, long> state, in A64Instruction ins)
+    {
+        if (ins.IsCall)
+        {
+            for (byte r = 0; r <= 18; r++) state.Remove(r);
+            state.Remove(30);
+            return;
+        }
+        long? value = null;
+        if (ins.Op == A64Op.MovZ && ins.Amount == 0) value = ins.Imm;
+        else if (ins.Op == A64Op.OrrImm && ins.Rn == A64Instruction.Zr && !ins.SetFlags) value = ins.Imm;
+        else if (ins.Op == A64Op.Orr && ins.Rn == A64Instruction.Zr && ins.Amount == 0 && !ins.SetFlags && ins.Rm <= 30 && state.TryGetValue(ins.Rm, out long copied))
+            value = ins.Is64 ? copied : copied & 0xFFFFFFFF;
+        for (byte r = 0; r <= 30; r++)
+            if (A64Cfg.Writes(ins, r))
+            {
+                if (value != null && r == ins.Rd) state[r] = value.Value;
+                else state.Remove(r);
+            }
+    }
+
+    /// <summary>A jump to __cxa_end_catch that ends the function, in a handler.</summary>
+    private bool EndsCatchByTailCall(in A64Instruction i) =>
+        !NoTailEndCatch && i.Op == A64Op.B && i.Target != 0 && i.Target == _endCatch && (_block.Scope & 1) != 0 && _block.Scope >= 0;
+
     private bool IsUnwindCall(in A64Instruction i) =>
         i.Op == A64Op.Bl && i.Target != 0 && (i.Target == _beginCatch || i.Target == _endCatch || i.Target == _allocateException);
 
@@ -166,19 +258,44 @@ public sealed partial class A64Lifter
         // may copy the clause number elsewhere first, "mov x21, x1; ...; cmp w21, #1", and the test may come a
         // block or two later.)
         _decided.Clear();
+        // (Or with a register the clause is compared with whose value is known there: the clause number a catch before
+        // copied into it, where the code after that catch is only reached through it - "cmp w1, w19".)
+        Dictionary<Block, Dictionary<byte, long>>? known = NoFixedClauseRegisters ? null : KnownConstants(table, pads, padSelector, rawOf, blockAt);
+        // (Not for a pad of calls made inside a handler - an exception raised while another is being caught: what its
+        // test decides leads back into the handler around it, which is not taken apart.)
+        var handlerCode = new HashSet<ulong>();
+        if (known != null)
+            foreach (ulong pad in pads)
+                foreach (Block inside in Reach(blockAt[pad]))
+                    if (rawOf.TryGetValue(inside, out A64Block? code))
+                        foreach (A64Instruction ins in code.Instructions)
+                            handlerCode.Add(ins.Address);
         for (int t = 0; t < pads.Count; t++)
         {
             Block b = blockAt[pads[t]];
             var copies = new HashSet<byte> { 1 };
+            bool insideHandler = known != null && sites.Any(c => CanonicalPad(c.LandingPad) == pads[t] && handlerCode.Any(a => a >= c.Start && a < c.End));
             for (int hop = 0; hop < 8 && rawOf.TryGetValue(b, out A64Block? raw); hop++)
             {
                 int test = -1;
+                long tested = 0;
+                var state = !insideHandler && known != null && known.TryGetValue(b, out var atEntry) ? new Dictionary<byte, long>(atEntry) : null;
                 for (int k = 0; k < raw.Instructions.Count - 1; k++)
                 {
                     A64Instruction ins = raw.Instructions[k];
+                    Dictionary<byte, long>? before = state == null ? null : new Dictionary<byte, long>(state);
+                    if (state != null) StepConstants(state, ins);
                     if (ins.Op == A64Op.SubImm && ins.SetFlags && ins.Rd == A64Instruction.Zr && copies.Contains(ins.Rn))
                     {
                         test = k;
+                        tested = ins.Imm;
+                        continue;
+                    }
+                    if (ins.Op == A64Op.SubReg && ins.SetFlags && ins.Rd == A64Instruction.Zr && ins.Amount == 0 && copies.Contains(ins.Rn) &&
+                        before != null && before.TryGetValue(ins.Rm, out long held))
+                    {
+                        test = k;
+                        tested = held;
                         continue;
                     }
                     if (ins.SetFlags || ins.Op is A64Op.FCmp or A64Op.FCmpe or A64Op.CcmpImm or A64Op.CcmpReg or A64Op.CcmnImm or A64Op.CcmnReg
@@ -196,7 +313,7 @@ public sealed partial class A64Lifter
                     A64Instruction branch = raw.Instructions[^1];
                     if (test >= 0 && branch.Cond is 0 or 1)
                     {
-                        bool equal = padSelector[t] == raw.Instructions[test].Imm;
+                        bool equal = padSelector[t] == tested;
                         bool taken = branch.Cond == 0 ? equal : !equal;
                         Block dead = b.Succs[taken ? 1 : 0];
                         b.Succs.Remove(dead);

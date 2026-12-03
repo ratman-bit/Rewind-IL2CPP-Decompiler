@@ -88,7 +88,22 @@ public sealed partial class HirBuilder
     /// Whether a register argument of a direct call holds nothing the caller set (the register's value from before,
     /// undefined), and the called function's own code never reads that register.
     /// </summary>
-    private bool UnsetAndUnread(Node call, AbiParam p, int position)
+    /// <summary>
+    /// A reference argument the called code never reads, where what the register holds is no reference of any kind
+    /// (a method's runtime record left there from the caller's own entry, a class pointer, a number): the compiler did
+    /// not set it, seeing that the callee ignores it. The default is written, as for an argument never set.
+    /// </summary>
+    private bool UnreadMisfit(Node call, AbiParam p, int position, TypeSig type)
+    {
+        if (NoUnreadMisfits || p.Pass != PassKind.Integer || !IsReference(type) || IntAt(call, position) is not { } given) return false;
+        Sem s = Eval(given);
+        if (s is SNewObject or SUnboxed or SRef || (s is SVal { Type: var held } && (held == null || IsReference(held) || held is ByRefSig or PointerSig))) return false;
+        return UnsetAndUnread(call, p, position, anyValue: true);
+    }
+
+    private static readonly bool NoUnreadMisfits = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_MISFITS") != null;
+
+    private bool UnsetAndUnread(Node call, AbiParam p, int position, bool anyValue = false)
     {
         if (NoUnsetUnreadArguments || call.Aux is not CallInfo { Indirect: false, Intrinsic: null, Target: var target } ||
             p.Type is ByRefSig or PointerSig || _fn.Regs.IsStackPosition(position))
@@ -110,7 +125,7 @@ public sealed partial class HirBuilder
             variable = _fn.Regs.IntArgs[register];
         }
         else return false;
-        if (node == null || !(node.Op == Op.Undef || (node.Op == Op.Param && Eval(node) is SJunk))) return false;
+        if (node == null || (!anyValue && !(node.Op == Op.Undef || (node.Op == Op.Param && Eval(node) is SJunk)))) return false;
         return _p.ParameterBits(target, variable) == 0;
     }
 
@@ -1958,7 +1973,7 @@ public sealed partial class HirBuilder
                     HExpr arg;
                     // An argument the caller never set, of a parameter the called code never reads (the compiler,
                     // seeing the whole program, dropped its setup): any value will do, and the default is written.
-                    if (UnsetAndUnread(call, p, position)) arg = DefaultOf(type);
+                    if (UnsetAndUnread(call, p, position) || UnreadMisfit(call, p, position, type)) arg = DefaultOf(type);
                     // A value the code called through writes in itself (the same at every call).
                     else if (fixedArguments != null && fixedArguments.TryGetValue(p.Position, out long bits))
                         arg = ValueFromBits(new HConst(bits, _long), type, Math.Max(1, _p.Layouts.SizeOf(type).Size));

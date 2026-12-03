@@ -82,6 +82,38 @@ public sealed partial class HirBuilder
         return Coerce(e, type);
     }
 
+    private static readonly bool NoUnsetUnreadArguments = Environment.GetEnvironmentVariable("REWIND_NO_UNSET_UNREAD_ARGUMENTS") != null;
+
+    /// <summary>
+    /// Whether a register argument of a direct call holds nothing the caller set (the register's value from before,
+    /// undefined), and the called function's own code never reads that register.
+    /// </summary>
+    private bool UnsetAndUnread(Node call, AbiParam p, int position)
+    {
+        if (NoUnsetUnreadArguments || call.Aux is not CallInfo { Indirect: false, Intrinsic: null, Target: var target } ||
+            p.Type is ByRefSig or PointerSig || _fn.Regs.IsStackPosition(position))
+            return false;
+        Node? node;
+        int variable;
+        if (p.Pass == PassKind.Float)
+        {
+            int register = _fn.Regs.FloatRegisterOf(position);
+            if (register < 0) return false;
+            node = Input(call, ArgSlotKind.FloatReg, register * 4);
+            variable = _fn.Regs.FloatLane(register, 0);
+        }
+        else if (p.Pass == PassKind.Integer)
+        {
+            int register = _fn.Regs.IntRegisterOf(position);
+            if (register < 0 || register >= _fn.Regs.IntArgs.Length) return false;
+            node = Input(call, ArgSlotKind.IntReg, register);
+            variable = _fn.Regs.IntArgs[register];
+        }
+        else return false;
+        if (node == null || !(node.Op == Op.Undef || (node.Op == Op.Param && Eval(node) is SJunk))) return false;
+        return _p.ParameterBits(target, variable) == 0;
+    }
+
     private HExpr Missing(TypeSig type, Node? call = null, int position = -1)
     {
         // A stack-passed argument of a function whose code never reads one (see ProgramAnalysis.ReadsStackArguments,
@@ -1882,8 +1914,11 @@ public sealed partial class HirBuilder
                 {
                     TypeSig type = p.Type!;
                     HExpr arg;
+                    // An argument the caller never set, of a parameter the called code never reads (the compiler,
+                    // seeing the whole program, dropped its setup): any value will do, and the default is written.
+                    if (UnsetAndUnread(call, p, position)) arg = DefaultOf(type);
                     // A value the code called through writes in itself (the same at every call).
-                    if (fixedArguments != null && fixedArguments.TryGetValue(p.Position, out long bits))
+                    else if (fixedArguments != null && fixedArguments.TryGetValue(p.Position, out long bits))
                         arg = ValueFromBits(new HConst(bits, _long), type, Math.Max(1, _p.Layouts.SizeOf(type).Size));
                     else if (p.Pass == PassKind.Float) arg = FloatAt(call, position, p.IsDouble);
                     else if (p.Pass is PassKind.IntegerPair or PassKind.FloatAggregate)

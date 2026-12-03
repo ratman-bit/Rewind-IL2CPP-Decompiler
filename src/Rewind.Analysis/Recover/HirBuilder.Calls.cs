@@ -95,12 +95,19 @@ public sealed partial class HirBuilder
     /// </summary>
     private bool UnreadMisfit(Node call, AbiParam p, int position, TypeSig type)
     {
-        if (NoUnreadMisfits || p.Pass != PassKind.Integer || !IsReference(type) || IntAt(call, position) is not { } given) return false;
+        if (NoUnreadMisfits || p.Pass != PassKind.Integer || IntAt(call, position) is not { } given) return false;
+        // (A number taken where the register holds the runtime's own data - a class, a method's record, a vtable: no
+        // value of the program's at all - is the same, and for the same reason.)
+        // (Told by the value's shape alone: evaluated here, ahead of its own use, its meaning would be fixed too early.)
+        if (!IsReference(type))
+            return !NoUnreadMetadataNumbers && given.Op == Op.SlotValue && _m.ResolveUsageSlot((ulong)given.Imm) is not { Kind: UsageKind.StringLiteral } &&
+                   UnsetAndUnread(call, p, position, anyValue: true);
         Sem s = Eval(given);
         if (s is SNewObject or SUnboxed or SRef || (s is SVal { Type: var held } && (held == null || IsReference(held) || held is ByRefSig or PointerSig))) return false;
         return UnsetAndUnread(call, p, position, anyValue: true);
     }
 
+    private static readonly bool NoUnreadMetadataNumbers = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_METADATA_NUMBERS") != null;
     private static readonly bool NoUnreadMisfits = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_MISFITS") != null;
 
     private bool UnsetAndUnread(Node call, AbiParam p, int position, bool anyValue = false)

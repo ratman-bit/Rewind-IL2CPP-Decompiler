@@ -72,8 +72,28 @@ public sealed partial class Normalizer(ProgramAnalysis program)
             changed |= CollapseDelegateInits();
             changed |= CollapseDelegateGuards();
             changed |= CollapsePInvokeTargets();
+            // (A slot whose address only now is a constant - read through a merge that collapsed - is a slot too.)
+            if (!NoLateSlotLoads && LateSlotLoads()) changed = true;
         }
         return _result;
+    }
+
+    private static readonly bool NoLateSlotLoads = Environment.GetEnvironmentVariable("REWIND_NO_LATE_SLOT_LOADS") != null;
+
+    private bool LateSlotLoads()
+    {
+        bool any = false;
+        foreach (Block b in _fn.Blocks)
+            foreach (Node n in b.Nodes)
+                if (!n.Dead && n.Op == Op.Load && n.Type == VT.I64 && n.In[0].IsConst && IsMetadataSlot((ulong)n.In[0].Imm))
+                {
+                    any = true;
+                    break;
+                }
+        if (!any) return false;
+        CanonicalizeSlotLoads();
+        ApplyReplacements();
+        return true;
     }
 
     /// <summary>
@@ -1712,7 +1732,7 @@ public sealed partial class Normalizer(ProgramAnalysis program)
             {
                 Node input = Resolve(raw);
                 if (ReferenceEquals(input, phi) || ReferenceEquals(input, same)) continue;
-                if (same != null && SameValue(input, same))
+                if (same != null && (SameValue(input, same) || (!NoRepeatedLoads && RepeatedLoad(input, same, ref cfg))))
                 {
                     identical = false;
                     continue;
@@ -1742,6 +1762,49 @@ public sealed partial class Normalizer(ProgramAnalysis program)
     }
 
     private static readonly bool NoPhiCycles = Environment.GetEnvironmentVariable("REWIND_NO_PHI_CYCLES") != null;
+    private static readonly bool NoRepeatedLoads = Environment.GetEnvironmentVariable("REWIND_NO_REPEATED_LOADS") != null;
+
+    /// <summary>
+    /// Two loads of the same address where one comes first on every way to the other and nothing between them
+    /// stores or calls anything: the second reads what the first read (a class read out of a method's record again
+    /// after the call that initialized it was found to do nothing the program sees).
+    /// </summary>
+    private bool RepeatedLoad(Node a, Node b, ref Cfg? cfg)
+    {
+        if (a.Op != Op.Load || b.Op != Op.Load || a.Type != b.Type || a.Block == null || b.Block == null) return false;
+        if (!SameValue(Resolve(a.In[0]), Resolve(b.In[0]))) return false;
+        cfg ??= new Cfg(_fn);
+        return Unwritten(a, b, cfg) || Unwritten(b, a, cfg);
+    }
+
+    /// <summary>Whether <paramref name="first"/> comes before <paramref name="later"/> on every way, with no store or call after it on the way.</summary>
+    private static bool Unwritten(Node first, Node later, Cfg cfg)
+    {
+        Block from = first.Block!, to = later.Block!;
+        if (!cfg.Dominates(from, to)) return false;
+        static bool Writes(Node n) => !n.Dead && n.Op is Op.Store or Op.Call or Op.TailCall;
+        if (ReferenceEquals(from, to))
+        {
+            int i = from.Nodes.IndexOf(first), j = from.Nodes.IndexOf(later);
+            return i >= 0 && j > i && !from.Nodes.Skip(i + 1).Take(j - i - 1).Any(Writes);
+        }
+        int start = from.Nodes.IndexOf(first);
+        if (start < 0 || from.Nodes.Skip(start + 1).Any(Writes)) return false;
+        int end = to.Nodes.IndexOf(later);
+        if (end < 0 || to.Nodes.Take(end).Any(Writes)) return false;
+        // Every block on a way from the first to the later one (back from the later one up to the first, which is
+        // above it): none may write. (A way around a loop back into the later block counts as one that writes.)
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>(to.Preds);
+        while (work.Count > 0)
+        {
+            Block at = work.Pop();
+            if (ReferenceEquals(at, from) || !seen.Add(at)) continue;
+            if (ReferenceEquals(at, to) || seen.Count > 64 || at.Nodes.Any(Writes)) return false;
+            foreach (Block p in at.Preds) work.Push(p);
+        }
+        return true;
+    }
 
     /// <summary>
     /// Merges that only pass one value around: each is given that value or another merge of the group, as a frame

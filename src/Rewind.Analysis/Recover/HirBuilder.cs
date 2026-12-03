@@ -354,6 +354,31 @@ public sealed partial class HirBuilder
                     });
                 }
         if (NoBoolConflicts) return;
+        // (A variable only ever given truth values - assigned them, or handed out as an "out bool" - holds a bool and
+        // nothing else: handed where a number is taken, it is that bool widened, 0 or 1, as C# writes "b ? 1 : 0".)
+        HashSet<HVar>? otherWrites = null;
+        if (!NoOnlyBoolSlots)
+        {
+            otherWrites = [];
+            foreach (HBlock block in _h.Blocks)
+                foreach (HStmt s in block.Statements)
+                {
+                    if (s is HAssign { Target: HLocal { Variable: var set }, Value: var value } && !IsTruthValue(value) && !IsBoolType(value.Type))
+                        otherWrites.Add(set);
+                    var handedOut = new HashSet<HExpr>(ReferenceEqualityComparer.Instance);
+                    FinallyFolding.Visit(s, e =>
+                    {
+                        if (e is HCall { Method.Parameters: var parameters } call && parameters.Length == call.Arguments.Length)
+                            for (int i = 0; i < call.Arguments.Length; i++)
+                                if (call.Arguments[i] is HAddressOf address && parameters[i].Type is ByRefSig { ElementType: var pointee } && IsBoolType(pointee))
+                                    handedOut.Add(address);
+                    });
+                    FinallyFolding.Visit(s, e =>
+                    {
+                        if (e is HAddressOf { Target: HLocal { Variable: var taken } } address && !handedOut.Contains(address)) otherWrites.Add(taken);
+                    });
+                }
+        }
         // A bool slot handed where another number is taken (an enum, a char): the slot held a bool for one
         // variable and that number for another. Read through the bool, the number would come out as 0 or 1.
         foreach (HBlock block in _h.Blocks)
@@ -363,7 +388,8 @@ public sealed partial class HirBuilder
                     if (e is not HCall call || call.Method.Parameters.Length != call.Arguments.Length) return;
                     for (int i = 0; i < call.Arguments.Length; i++)
                         if (call.Arguments[i] is HLocal { Variable: var v } local && IsBoolType(local.Type) && offsetOf.TryGetValue(v, out int at) &&
-                            call.Method.Parameters[i].Type is var wanted && !IsBoolType(wanted) && IsNumber(wanted))
+                            call.Method.Parameters[i].Type is var wanted && !IsBoolType(wanted) && IsNumber(wanted) &&
+                            (otherWrites == null || otherWrites.Contains(v) || SharesStack(v, at)))
                         {
                             FrameConflicts.Add(at);
                             BoolSlotConflicts.Add(at);
@@ -373,6 +399,18 @@ public sealed partial class HirBuilder
     }
 
     private static bool IsBoolType(TypeSig? t) => t is PrimitiveSig { Element: Il2CppTypeEnum.Boolean };
+
+    /// <summary>Whether another variable of the stack lies over any byte of this one's.</summary>
+    private bool SharesStack(HVar variable, int at)
+    {
+        int end = at + Math.Max(1, _p.Layouts.SizeOf(variable.Type).Size);
+        foreach (var ((offset, _), other) in _frameVars)
+        {
+            if (ReferenceEquals(other, variable)) continue;
+            if (offset < end && at < offset + Math.Max(1, _p.Layouts.SizeOf(other.Type).Size)) return true;
+        }
+        return false;
+    }
 
     /// <summary>A number of any width, or an enum.</summary>
     private static bool IsNumber(TypeSig? t) => t switch
@@ -780,6 +818,7 @@ public sealed partial class HirBuilder
     private static readonly bool NoStaticRefs = Environment.GetEnvironmentVariable("REWIND_NO_STATIC_REFS") != null;
     private static readonly bool NoMergedStructBits = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_STRUCT_BITS") != null;
     private static readonly bool NoArgumentConflicts = Environment.GetEnvironmentVariable("REWIND_NO_ARGUMENT_CONFLICTS") != null;
+    private static readonly bool NoOnlyBoolSlots = Environment.GetEnvironmentVariable("REWIND_NO_ONLY_BOOL_SLOTS") != null;
     private static readonly bool NoStructSlotLeniency = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_SLOT_LENIENCY") != null;
     private static readonly bool NoWideSwitches = Environment.GetEnvironmentVariable("REWIND_NO_WIDE_SWITCHES") != null;
 

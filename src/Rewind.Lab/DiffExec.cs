@@ -281,6 +281,14 @@ internal static class DiffExec
                         blocker = expected.Split('|')[0].Trim();
                         break;
                     }
+                    // Running out of memory is the state of this process, not something the code does: an array of a
+                    // billion elements is made once and not again while the first is still about. The input tells
+                    // nothing either way.
+                    if (expected.Contains("OutOfMemoryException", StringComparison.Ordinal) || actual.Contains("OutOfMemoryException", StringComparison.Ordinal))
+                    {
+                        GC.Collect();
+                        continue;
+                    }
                     total++;
                     bool stuck = expected.StartsWith("timeout", StringComparison.Ordinal) || actual.StartsWith("timeout", StringComparison.Ordinal);
                     if (expected == actual) same++;

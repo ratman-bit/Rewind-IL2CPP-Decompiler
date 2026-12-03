@@ -2272,9 +2272,11 @@ public sealed partial class HirBuilder
             if (a.Offset == 0) return new PObjKlass(a.Base!);
             Place direct = FieldPlace(e, type, (int)a.Offset, size);
             // Not a field of the static type: a type test on the way here may have shown the object to be more.
-            if (direct is PUnknown && TestedType(a.Base!) is { } tested && !ReferenceEquals(tested, type) && IsReference(tested))
+            if (direct is PUnknown && TestedType(a.Base!, out bool fromGuard) is { } tested && !ReferenceEquals(tested, type) && IsReference(tested))
             {
-                var cast = new HTypeExpr(HTypeOp.CastClass, tested, e) { Type = tested };
+                // (Past a removed guard that threw NullReferenceException for anything else: "(o as T)", which does
+                // the same for anything else.)
+                var cast = new HTypeExpr(fromGuard ? HTypeOp.IsInst : HTypeOp.CastClass, tested, e) { Type = tested };
                 Place refined = FieldPlace(cast, tested, (int)a.Offset, size);
                 if (refined is not PUnknown) return refined;
             }

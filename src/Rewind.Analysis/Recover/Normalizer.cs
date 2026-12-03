@@ -28,6 +28,12 @@ public sealed class NormalizeResult
     /// was not kept (the method never reads it), the check says which object it was.
     /// </summary>
     public List<(Node Object, Block Guard, Block Next, ulong At)> NullChecks = [];
+    /// <summary>
+    /// Guards taken out that raised NullReferenceException where their test was not a test for null: the test (a
+    /// class test, "(o as T).f" compiled as a test and a throw), the block it ended, the one it led on to, and which
+    /// way of it threw. Where the test says the object is an instance, the object is one past it.
+    /// </summary>
+    public List<(Node Condition, Block Guard, Block Next, int ThrowSide)> TypeGuards = [];
     public int GuardsRemoved, HelpersRemoved, RegionsRemoved;
 }
 
@@ -1528,6 +1534,8 @@ public sealed partial class Normalizer(ProgramAnalysis program)
                     _result.Casts.Add(new CastFact(p, PhiInputFor(a, target, p), PhiInputFor(b, target, p)));
                 if (kind == ThrowKind.NullReference && term.In[0] is { Op: Op.CmpEq or Op.CmpNe } test && test.In[1].IsConstValue(0))
                     _result.NullChecks.Add((test.In[0], p, other, term.Addr));
+                else if (kind == ThrowKind.NullReference && term.In[0] is { Op: Op.CmpEq or Op.CmpNe })
+                    _result.TypeGuards.Add((term.In[0], p, other, side));
                 if (kind == ThrowKind.Overflow) NoteOverflow(term.In[0]);
 
                 RemoveEdge(p, target);
@@ -2262,6 +2270,13 @@ public sealed partial class Normalizer(ProgramAnalysis program)
                 s.Succs.Clear();
                 s.Preds.Clear();
                 _fn.Blocks.Remove(s);
+                // (A type guard's blocks, followed into the block they are part of now.)
+                for (int g = 0; g < _result.TypeGuards.Count; g++)
+                {
+                    var tg = _result.TypeGuards[g];
+                    if (ReferenceEquals(tg.Guard, s) || ReferenceEquals(tg.Next, s))
+                        _result.TypeGuards[g] = (tg.Condition, ReferenceEquals(tg.Guard, s) ? p : tg.Guard, ReferenceEquals(tg.Next, s) ? p : tg.Next, tg.ThrowSide);
+                }
                 // A class check found in s is in p now, still from the same node (or past the end, s's end) on.
                 for (int c = 0; c < _result.Casts.Count; c++)
                 {

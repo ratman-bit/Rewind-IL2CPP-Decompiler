@@ -545,6 +545,10 @@ public sealed partial class HirBuilder
 
     private Cfg _cfg = null!;
     private readonly Dictionary<Block, List<(Node Object, TypeSig Type)>> _typeFacts = [];
+    /// <summary>Type facts that come from a removed guard (see NormalizeResult.TypeGuards): there the object is read through "as".</summary>
+    private readonly HashSet<(Block, Node)> _guardFacts = [];
+    private readonly List<(Node Condition, Block At, int ThrowSide)> _pendingTypeGuards = [];
+    private static readonly bool NoGuardTypeFacts = Environment.GetEnvironmentVariable("REWIND_NO_GUARD_TYPE_FACTS") != null;
 
     /// <summary>
     /// The type an object is known to have here because a type test on every way to this point succeeded.
@@ -721,14 +725,32 @@ public sealed partial class HirBuilder
         return null;
     }
 
-    private TypeSig? TestedType(Node obj)
+    private TypeSig? TestedType(Node obj) => TestedType(obj, out _);
+
+    private TypeSig? TestedType(Node obj, out bool fromGuard)
     {
+        fromGuard = false;
+        // The removed guards on every way here, now that what they tested is known.
+        for (int i = _pendingTypeGuards.Count - 1; i >= 0 && _block != null; i--)
+        {
+            var (condition, at, throwSide) = _pendingTypeGuards[i];
+            if (!ReferenceEquals(at, _block) && !(_cfg.IsReachable(at) && _cfg.Dominates(at, _block))) continue;
+            _pendingTypeGuards.RemoveAt(i);
+            // (The way that went on is the one where the test says "an instance".)
+            if (InstanceTestOf(condition) is not var (tested, testedType, whenTrue) || (whenTrue ? 0 : 1) != 1 - throwSide) continue;
+            if (!_typeFacts.TryGetValue(at, out List<(Node Object, TypeSig Type)>? facts)) _typeFacts[at] = facts = [];
+            facts.Add((tested, testedType));
+            _guardFacts.Add((at, tested));
+        }
         int guard = 0;
         for (Block? b = _block; b != null && guard++ < 4096; b = _cfg.ImmediateDominator(b))
             if (_typeFacts.TryGetValue(b, out List<(Node Object, TypeSig Type)>? facts))
                 foreach (var (o, t) in facts)
                     if (ReferenceEquals(o, obj) || SameCaught(o, obj))
+                    {
+                        fromGuard = _guardFacts.Contains((b, o));
                         return t;
+                    }
         return null;
     }
 
@@ -1043,6 +1065,19 @@ public sealed partial class HirBuilder
             if (!list.Contains(type)) list.Add(type);
             AddCastPlace(cast.Object, cast.At, cast.From, cast.Over, type);
         }
+
+        // A class test whose other way threw NullReferenceException ("(o as T).f"): past it, o is a T. (What the
+        // test is, is worked out when it is asked for, from code translated by then; see TestedType.)
+        if (!NoGuardTypeFacts)
+            foreach (var (condition, guard, next, throwSide) in _l.Normalization.TypeGuards)
+            {
+                // (The block it led on to, where only the guard leads there - or the guard's own, the two merged into one.)
+                Block? at = !_fn.Blocks.Contains(next) ? null
+                    : ReferenceEquals(next, guard) ? guard
+                    : next.Preds.Count == 1 && ReferenceEquals(next.Preds[0], guard) ? next
+                    : null;
+                if (at != null && reach.IsReachable(at)) _pendingTypeGuards.Add((condition, at, throwSide));
+            }
 
         BindParameters();
         FindFakeBoxes();

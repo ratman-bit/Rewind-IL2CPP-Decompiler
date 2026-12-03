@@ -199,6 +199,8 @@ public sealed partial class HirBuilder
     /// A struct that is one number and nothing else, where a number of that width is asked for: its field.
     /// (Code that computes with such a struct - its own methods above all - computes with the field.)
     /// </summary>
+    private static readonly bool NoPointerScalars = Environment.GetEnvironmentVariable("REWIND_NO_POINTER_SCALARS") != null;
+
     private HExpr ScalarOf(HExpr e, int bits)
     {
         HExpr inner = e;
@@ -210,6 +212,8 @@ public sealed partial class HirBuilder
             inner = new HField { Object = inner, Field = slot.Field, DeclaringType = inner.Type, Type = slot.Type };
             if (IsStructType(slot.Type)) continue;
             // (A narrower field read into a wider register - a ushort struct loaded with movzx - is still the field.)
+            // (A pointer, where a number of a pointer's width is asked for, too.)
+            if (!NoPointerScalars && slot.Type is PointerSig && bits == _ptr * 8) return inner;
             return slot.Type is PrimitiveSig && !IsFloat(slot.Type) && (BitsOf(slot.Type) == bits || (!NoNarrowScalars && BitsOf(slot.Type) < bits)) ? inner : e;
         }
         return e;
@@ -1278,7 +1282,8 @@ public sealed partial class HirBuilder
                 offset += past;
             }
             else s = Eval(node);
-            if (!IsPointerLike(s) && !(s is SVal { Type: { } wrapper } && IsReferenceWrapper(wrapper))) continue;
+            if (!IsPointerLike(s) && !(s is SVal { Type: { } wrapper } && IsReferenceWrapper(wrapper)) &&
+                !(!NoPointerScalars && s is SVal { Type: { } onePointer, Expr: var held } && IsStructType(onePointer) && ScalarOf(held, _ptr * 8) is { Type: PointerSig })) continue;
             baseNode = node;
             baseSem = s;
             break;
@@ -2027,6 +2032,12 @@ public sealed partial class HirBuilder
         {
             e = new HField { Object = e, Field = only.Field, DeclaringType = type, Type = only.Type };
             type = only.Type;
+        }
+        // So does a struct that is nothing but one pointer (a NativeList: its UnsafeList*): used as an address, the pointer.
+        if (!NoPointerScalars && IsStructType(type) && ScalarOf(e, _ptr * 8) is { Type: PointerSig onlyPointer } inner)
+        {
+            e = inner;
+            type = onlyPointer;
         }
 
         switch (type)

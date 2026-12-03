@@ -102,6 +102,8 @@ public enum HelperKind
     /// calls. Later versions read it out of the method's record in place (virtualMethodPointer).
     /// </summary>
     MethodVirtualCallPointer,
+    /// <summary>ldexp(x, n) / ldexpf / scalbn / scalbnf: x times two to the n.</summary>
+    Ldexp,
 }
 
 public sealed record HelperInfo(HelperKind Kind, int IntArgs, bool NoReturn, bool ReturnsValue, string Name)
@@ -276,6 +278,8 @@ public sealed class RuntimeHelpers
         if (MathFunctions.TryGetValue(core, out var math))
             return new HelperInfo(HelperKind.MathFunction, 0, false, true, name) { FloatArgs = math.Args, IsDouble = math.IsDouble, MathName = math.Managed };
         if (core is "modf" or "modff") return new HelperInfo(HelperKind.Modf, 2, false, true, name) { FloatArgs = 1, IsDouble = core == "modf" };
+        if (core is "ldexp" or "ldexpf" or "scalbn" or "scalbnf")
+            return new HelperInfo(HelperKind.Ldexp, 1, false, true, name) { FloatArgs = 1, IsDouble = core is "ldexp" or "scalbn" };
         if (core is "sincos" or "sincosf") return new HelperInfo(HelperKind.SinCos, 2, false, false, name) { FloatArgs = 1, IsDouble = core == "sincos" };
         if (core is "__stack_chk_fail") return new HelperInfo(HelperKind.StackCheckFail, 0, true, false, name);
         // UnBox(Il2CppObject*, Il2CppClass*) as clang leaves it a function of its own (Itanium name).

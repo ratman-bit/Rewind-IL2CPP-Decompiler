@@ -1001,6 +1001,15 @@ public sealed class ProgramAnalysis
                 Returns = CallReturn.Void,
             };
         }
+        else if (helper is { Kind: HelperKind.Ldexp })
+        {
+            // ldexp(x, n): a floating point value, then an int; the result comes back as floating point.
+            shape = new CallShape
+            {
+                Count = 2, IsFloat = [true, false, false, false], IsDouble = [helper.IsDouble, false, false, false],
+                Returns = helper.IsDouble ? CallReturn.Double : CallReturn.Float,
+            };
+        }
         else if (helper is { Kind: HelperKind.Modf })
         {
             // modf(x, &whole): a floating point value, then a pointer; the fraction comes back as floating point.

@@ -2710,6 +2710,29 @@ public sealed partial class HirBuilder
                 FinishCall(call, value, helper.IsDouble ? ReturnKind.Double : ReturnKind.Float, type, tail);
                 return;
             }
+            case HelperKind.Ldexp:
+            {
+                // x * 2^n: Math(F).ScaleB where the class library has it; otherwise worked out in double precision,
+                // where scaling a float by a power of two is exact and the one rounding is the conversion back.
+                TypeSig type = helper.IsDouble ? _double : _float;
+                Node? exponentNode = IntAt(call, IntArgPosition(0, 1));
+                if (exponentNode == null) break;
+                HExpr x = FloatAt(call, FloatArgPosition(0), helper.IsDouble);
+                HExpr n = ValueFor(exponentNode, _int);
+                MethodDef? scaleB = _m.FindType(helper.IsDouble ? "System.Math" : "System.MathF")?.Methods.FirstOrDefault(m =>
+                    m.IsStatic && m.Name == "ScaleB" && m.Parameters.Length == 2 && ReferenceEquals(m.Parameters[0].Type, type) &&
+                    ReferenceEquals(m.Parameters[1].Type, _int) && IsAccessible(m));
+                HExpr value;
+                if (scaleB != null) value = new HCall { Method = scaleB, Arguments = [x, n], Type = type };
+                else
+                {
+                    HExpr power = MathCall("Pow", true, new HConst(2.0, _double), new HConv(HConvKind.R8, n) { Type = _double });
+                    HExpr wide = new HBinary(HBinaryOp.Mul, helper.IsDouble ? x : new HConv(HConvKind.R8, x) { Type = _double }, power) { Type = _double };
+                    value = helper.IsDouble ? wide : new HConv(HConvKind.R4, wide) { Type = _float };
+                }
+                FinishCall(call, value, helper.IsDouble ? ReturnKind.Double : ReturnKind.Float, type, tail);
+                return;
+            }
             case HelperKind.Modf:
             {
                 // modf(x, &whole): the whole part is x truncated toward zero, the result is what is left - and

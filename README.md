@@ -231,7 +231,7 @@ debug symbols are all there to compare against.
 | Method addresses against debug symbols | 39,257 of 39,257 (Windows x64, v39), 34,680 of 34,680 (Android ARM64, v39), 10,229 of 10,229 (Android, v31.1) |
 | Rebuilt assemblies against the originals | identical type, field and method tokens and signatures; 43,141 of 43,141 overrides; 133,358 of 133,358 attributes |
 | Runtime function identification | no wrong identifications in 5 build configurations, including 2 the library wasn't built from |
-| Behavior of recovered code | 165 of 179 comparable test methods behave exactly like the original on up to 60 inputs each (the 6000.3.12f1 test project, Windows x64; 164 for the Android ARM64 build) |
+| Behavior of recovered code | 164 of 179 comparable test methods behave exactly like the original on up to 60 inputs each (the 6000.3.12f1 test project, both the Windows x64 and the Android ARM64 build) |
 
 The behavior check is `rewind-lab diff-exec`. It loads the original assembly and the rebuilt one side by side,
 calls the same static methods with the same inputs, and compares the results, any exceptions and any changes
@@ -245,12 +245,12 @@ gap marked.
 
 | Unity version | Metadata | Method addresses against debug symbols | Complete bodies, the project's own assembly | Complete bodies, whole game |
 | --- | --- | --- | --- | --- |
-| 2020.3.49f1 | v27.1 | 106,376 of 106,376 | 508 of 514 (98.8%) | 92,947 of 95,857 (97.0%) |
-| 2021.3.45f2 | v31 | 117,312 of 117,312 | 506 of 514 (98.4%) | 101,554 of 105,241 (96.5%) |
-| 2022.3.62f3 | v31.1 | 125,112 of 125,112 | 508 of 516 (98.4%) | 108,849 of 112,687 (96.6%) |
-| 6000.0.85f2 | v31.1 | 136,870 of 136,870 | 506 of 514 (98.4%) | 118,210 of 123,449 (95.8%) |
-| 6000.2.9f1 | v31.1 | 138,340 of 138,340 | 508 of 516 (98.4%) | 119,511 of 124,794 (95.8%) |
-| 6000.3.12f1 | v39 | 146,603 of 146,603 | 508 of 516 (98.4%) | 126,462 of 132,027 (95.8%) |
+| 2020.3.49f1 | v27.1 | 106,376 of 106,376 | 508 of 514 (98.8%) | 93,003 of 95,857 (97.0%) |
+| 2021.3.45f2 | v31 | 117,312 of 117,312 | 506 of 514 (98.4%) | 101,643 of 105,241 (96.6%) |
+| 2022.3.62f3 | v31.1 | 125,112 of 125,112 | 508 of 516 (98.4%) | 108,939 of 112,687 (96.7%) |
+| 6000.0.85f2 | v31.1 | 136,870 of 136,870 | 506 of 514 (98.4%) | 118,300 of 123,449 (95.8%) |
+| 6000.2.9f1 | v31.1 | 138,340 of 138,340 | 508 of 516 (98.4%) | 119,602 of 124,794 (95.8%) |
+| 6000.3.12f1 | v39 | 146,603 of 146,603 | 508 of 516 (98.4%) | 126,556 of 132,027 (95.9%) |
 
 The whole game includes Unity's and .NET's own class libraries, which is most of the code.
 
@@ -262,10 +262,10 @@ collection). The 6000.3.12f1 library is an earlier one, built from another proje
 project's builds were new to it. None of the six libraries made a wrong identification on a build it wasn't
 built from.
 
-Bodies in those held-out builds are a different matter: Master builds recover fewer. 85.5% to 86.6% of the
-whole game is complete in the five Master builds optimized for size, and 88.0% in the 2020.3 one.
+Bodies in those held-out builds are a different matter: Master builds recover fewer. 85.6% to 86.7% of the
+whole game is complete in the five Master builds optimized for size, and 88.1% in the 2020.3 one.
 
-The behavior check gives the same picture on every version. On 6000.3.12f1, 165 of the project's 179
+The behavior check gives the same picture on every version. On 6000.3.12f1, 164 of the project's 179
 comparable methods behave exactly like the original, and the other versions are within two methods of
 that (164 to 166 of 178 or 179). The methods that differ are mostly the same ones on every version. Some
 return objects that are never equal between two runs (iterators, delegates) and some run into the time
@@ -274,8 +274,8 @@ string methods.
 
 Without a library for its own version, a game is read with whichever other library recognizes most of its
 runtime. Taking each game's own library away left 77.2% of the 2020.3.49f1 game complete instead of 97.0%,
-and 94.9% instead of 96.6% for 2022.3.62f3. For 2021.3.45f2 it made little difference (96.3% instead of
-96.5%), and for the three Unity 6 versions next to none (13 methods at most).
+and 94.9% instead of 96.7% for 2022.3.62f3. For 2021.3.45f2 it made little difference (96.4% instead of
+96.6%), and for the three Unity 6 versions next to none (9 methods at most).
 
 ### Android (ARM64)
 
@@ -289,8 +289,8 @@ two libraries, applied to the other version's build, made no wrong identificatio
 | What was checked | Android ARM64 | The same project for Windows x64 |
 | --- | --- | --- |
 | Complete bodies, the project's own assembly | 503 of 516 (97.5%) | 508 of 516 (98.4%) |
-| Complete bodies, whole game | 125,521 of 130,615 (96.1%) | 126,462 of 132,027 (95.8%) |
-| Behavior check: comparable methods that behave exactly like the original | 164 of 179 | 165 of 179 |
+| Complete bodies, whole game | 125,566 of 130,615 (96.1%) | 126,556 of 132,027 (95.9%) |
+| Behavior check: comparable methods that behave exactly like the original | 164 of 179 | 164 of 179 |
 
 Most of what is left on ARM64 the x64 build has as well (fully shared generic code, code inlined from other
 classes). On top of that come stack buffers handed around as pointers, and calls whose object clang stopped
@@ -322,10 +322,11 @@ object checked for null before it (or on `this`) where the method's own code sho
 object, and an object of a type the method cannot be called on is marked as a gap instead of being written out;
 with that, 158,729 bodies are complete (97.8%). clang gives the calls of one `try` block several landing pads
 that repeat the start of the handler (the test of the clause, the class test of the `catch`); read as copies of
-one another, they no longer stop the `try` from being rebuilt, and 158,869 bodies are complete (97.9%). What is
-still open there is mostly calls on objects the code did not keep where the method does read its object,
-addresses whose base has no known type, stack buffers used as data, and landing pads that set a register to a
-value of their own.
+one another, they no longer stop the `try` from being rebuilt, and 158,869 bodies are complete (97.9%). Pads
+that do set registers to values of their own are told apart by what the handler code can read; where they still
+differ, the `try` keeps them apart, by a number set before each call, and 159,031 bodies are complete (98.0%).
+What is still open there is mostly calls on objects the code did not keep where the method does read its object,
+addresses whose base has no known type, and stack buffers used as data.
 
 ## What it can't do yet
 

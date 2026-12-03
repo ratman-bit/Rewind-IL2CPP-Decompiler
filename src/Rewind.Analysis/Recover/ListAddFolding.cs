@@ -389,6 +389,7 @@ internal static class ListAddFolding
         FinallyFolding.Visit(e, x =>
         {
             if (x is HCall { Method: { Name: var name, IsStatic: false } } call && name.StartsWith("get_", StringComparison.Ordinal) && call.Arguments.Length == 0) return;
+            if (PureCall(x)) return;
             if (x is HCall or HOpaque || x is HNewObject { Type: { IsValueType: false } }) quiet = false;
         });
         return quiet;
@@ -400,10 +401,18 @@ internal static class ListAddFolding
         bool quiet = true;
         FinallyFolding.Visit(e, x =>
         {
+            if (PureCall(x)) return;
             if (x is HCall or HOpaque || x is HNewObject { Type: { IsValueType: false } }) quiet = false;
         });
         return quiet;
     }
+
+    private static readonly bool NoPureMathCalls = Environment.GetEnvironmentVariable("REWIND_NO_LIST_ADD_PURE_CALLS") != null;
+
+    /// <summary>A call that only computes a value from its arguments: System.Math and MathF, and the bit moves of BitConverter.</summary>
+    private static bool PureCall(HExpr x) =>
+        !NoPureMathCalls && x is HCall { This: null, Method: { IsStatic: true, DeclaringType: { Namespace: "System", Name: "Math" or "MathF" } } } ||
+        (x is HCall && HirBuilder.IsPure(x));
 
     internal static bool MentionsExpr(HExpr e, HExpr list)
     {

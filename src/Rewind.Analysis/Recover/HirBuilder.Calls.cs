@@ -1834,8 +1834,10 @@ public sealed partial class HirBuilder
                         // may be one whose type was not found, holding the object, and is looked at only where it
                         // could not be written so.)
                         bool callResult = node.Op == Op.Proj && node.In[0].Op == Op.Call;
+                        // A struct wrapping the object (see IsReferenceWrapper): the receiver is the object.
+                        if (thisExpr.Type is { } wrapper && IsReferenceWrapper(wrapper)) thisExpr = Coerce(thisExpr, p.Type);
                         if (!NoUnkeptObjects && IsReference(p.Type) && thisExpr.Type is { } given &&
-                            (callResult ? given is PrimitiveSig { IsValueType: true } : CannotTake(given, p.Type)))
+                            ((callResult && given is PrimitiveSig { IsValueType: true }) || CannotTake(given, p.Type)))
                         {
                             // (The call that gave the number is made all the same, where it was: written out in
                             // place of the object, it would otherwise not be made at all.)
@@ -1856,8 +1858,6 @@ public sealed partial class HirBuilder
                             }
                             break;
                         }
-                        // A struct wrapping the object (see IsReferenceWrapper): the receiver is the object.
-                        if (thisExpr.Type is { } held && IsReferenceWrapper(held)) thisExpr = Coerce(thisExpr, p.Type);
                         if (Eval(node) is SNewObject) { }
                         else if (CheckedClassHere(node) is { } checkedAs && !IsAssignable(thisExpr.Type, p.Type))
                             thisExpr = new HTypeExpr(HTypeOp.CastClass, checkedAs, thisExpr) { Type = checkedAs };
@@ -2224,6 +2224,7 @@ public sealed partial class HirBuilder
             BuildCall(call, native.Method, [], [], isVirtual: false, tail, null, skipFirst: false);
             return;
         }
+        if (target is SInvoker invoker && BuildInvokerCall(call, invoker, tail)) return;
         if (target is SMethodCode code)
         {
             // The code pointer of a method's own record, called with the method's arguments and the record itself.
@@ -2356,10 +2357,12 @@ public sealed partial class HirBuilder
     /// </summary>
     private bool CannotTake(TypeSig given, TypeSig wanted)
     {
+        if (given is GenericParamSig || wanted is GenericParamSig || !IsReference(wanted)) return false;
+        if (wanted.Definition is not { IsInterface: false } b || b.BaseType == null) return false; // (an interface, or object itself)
+        // A number, or a struct (boxed only for what it inherits: object's and ValueType's methods).
         if (given is PrimitiveSig { IsValueType: true }) return true;
-        if (given is GenericParamSig || wanted is GenericParamSig || !IsReference(given) || !IsReference(wanted)) return false;
-        if (given.Definition is not { IsInterface: false } a || wanted.Definition is not { IsInterface: false } b) return false;
-        if (a.BaseType == null || b.BaseType == null) return false; // (object itself)
+        if (given.Definition is { IsValueType: true }) return !IsAssignable(given, wanted);
+        if (!IsReference(given) || given.Definition is not { IsInterface: false } a || a.BaseType == null) return false;
         return !IsAssignable(given, wanted) && !IsAssignable(wanted, given);
     }
 
@@ -2802,6 +2805,11 @@ public sealed partial class HirBuilder
                     if (IntAt(call, 1 + i) is { } flag) arguments.Add(ValueFor(flag, _bool));
                 if (getType.Parameters.Length != arguments.Count) break;
                 FinishCall(call, new HCall { Method = getType, Arguments = arguments.ToArray(), Type = getType.ReturnType }, ReturnKind.Integer, getType.ReturnType, tail);
+                return;
+            }
+            case HelperKind.RuntimeConstrainedCall when !NoSharedGenerics:
+            {
+                if ((tail && _abi.Return != Rewind.Analysis.Abi.ReturnKind.Void) || !BuildConstrainedCall(call, tail)) break;
                 return;
             }
             case HelperKind.GetInstanceFieldDataPointer when !NoSharedGenerics:

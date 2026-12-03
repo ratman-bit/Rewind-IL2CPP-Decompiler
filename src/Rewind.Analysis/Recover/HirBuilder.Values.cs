@@ -303,6 +303,11 @@ public sealed partial class HirBuilder
     {
         // Room for a T taken off the stack pointer, in fully shared code (see HirBuilder.Shared).
         if (!NoSharedGenerics && n.Op == Op.Sub && AllocaSem(n) is { } room) return room;
+        // The top bit of a class's type flags, moved down or masked: whether the type is a value type.
+        if (!NoSharedGenerics && LoadAt(Unwidened(n.In[0]), _p.Klass.ByvalArg + _ptr) &&
+            ((n.Op == Op.ShrU && n.In[1].IsConstValue(31)) || (n.Op == Op.And && n.In[1].IsConst && n.In[1].UImm == 0x80000000UL)) &&
+            Eval(Unwidened(n.In[0])) is SValueTypeWord flags)
+            return new SIsValueType(flags.Type, true);
         HBinaryOp op = n.Op switch
         {
             Op.Add => HBinaryOp.Add,
@@ -667,10 +672,14 @@ public sealed partial class HirBuilder
         // asks for it when it is not there yet). Once the code runs, it is there.
         if (!NoLazyContexts && n.Op is Op.CmpEq or Op.CmpNe && n.In[1].IsConstValue(0) && n.In[0].Op == Op.Load && Eval(n.In[0]) is SRgctx)
             return new SVal(new HConst(n.Op == Op.CmpNe, _bool));
+        // Whether a type is a value type, as a number compared with zero.
+        if (!NoSharedGenerics && n.Op is Op.CmpEq or Op.CmpNe && n.In[1].IsConstValue(0) && Unwidened(StripTruncation(n.In[0])) is { Op: Op.ShrU or Op.And } bit &&
+            LoadAt(Unwidened(bit.In[0]), _p.Klass.ByvalArg + _ptr) && Eval(n.In[0]) is SIsValueType asked)
+            return n.Op == Op.CmpNe ? asked : new SIsValueType(asked.Type, !asked.Wanted);
         // "sizeof(T) < sizeof(T) + 15": the guard against overflow before room for a T is taken off the stack
         // (see AllocaType). No type is that large; it holds.
-        if (!NoSharedGenerics && n.Op == Op.CmpLtU && n.In[1] is { Op: Op.Add } plus && ReferenceEquals(plus.In[0], n.In[0]) && plus.In[1].IsConstValue(15) &&
-            SizeRead(n.In[0]) && SharedSizeOf(n.In[0]) != null)
+        if (!NoSharedGenerics && n.Op == Op.CmpLtU && n.In[1] is { Op: Op.Add } plus && ReferenceEquals(Unwidened(plus.In[0]), Unwidened(n.In[0])) && plus.In[1].IsConstValue(15) &&
+            ((SizeRead(n.In[0]) && SharedSizeOf(n.In[0]) != null) || BoxedSizeOf(n.In[0]) != null))
             return new SVal(new HConst(true, _bool));
         // The top bit of a class's type flags, tested as the sign of the word: whether the type is a value type.
         if (!NoSharedGenerics && n.Op is Op.CmpLtS or Op.CmpLeS && LoadAt(n.In[0], _p.Klass.ByvalArg + _ptr) && Eval(n.In[0]) is SValueTypeWord word &&
@@ -1016,6 +1025,7 @@ public sealed partial class HirBuilder
     private sealed record PKlassOf(TypeSig Type) : Place;
     /// <summary>The code pointer kept in a method's runtime record.</summary>
     private sealed record PMethodCode(SMethod Method) : Place;
+    private sealed record PInvokerOf(SMethod Method) : Place;
     /// <summary>The pointer to a runtime generic context (of a class or a method), and one entry of such a context.</summary>
     private sealed record PRgctx(SRgctx Context) : Place;
     private sealed record PRgctxItem(SRgctx Context, int Index) : Place;
@@ -1793,25 +1803,29 @@ public sealed partial class HirBuilder
             case Rewind.Runtime.RgctxKind.Array when Inflate(item.Type) is { } element:
                 return new SKlass(_m.Sigs.SzArray(element));
             case Rewind.Runtime.RgctxKind.Constrained when !NoConstrainedDescriptors && Inflate(item.Type) is { } on:
-                return new SConstrained(on);
+                return new SConstrained(on) { Method = item.Method is { } called ? InflatedMethod(called) : null };
             case Rewind.Runtime.RgctxKind.Method when item.Method is { } open:
-            {
-                var classArguments = new TypeSig[open.ClassArguments.Length];
-                var methodArguments = new TypeSig[open.MethodArguments.Length];
-                for (int i = 0; i < classArguments.Length; i++)
-                {
-                    if (Inflate(open.ClassArguments[i]) is not { } closed) return SJunk.Instance;
-                    classArguments[i] = closed;
-                }
-                for (int i = 0; i < methodArguments.Length; i++)
-                {
-                    if (Inflate(open.MethodArguments[i]) is not { } closed) return SJunk.Instance;
-                    methodArguments[i] = closed;
-                }
-                return new SMethod(open.Method, new MethodInst { SpecIndex = -1, Method = open.Method, ClassArguments = classArguments, MethodArguments = methodArguments });
-            }
+                return (Sem?)InflatedMethod(open) ?? SJunk.Instance;
             default:
                 return SJunk.Instance;
+        }
+
+        // (The method with the context's type arguments put in.)
+        SMethod? InflatedMethod(MethodInst open)
+        {
+            var classArguments = new TypeSig[open.ClassArguments.Length];
+            var methodArguments = new TypeSig[open.MethodArguments.Length];
+            for (int i = 0; i < classArguments.Length; i++)
+            {
+                if (Inflate(open.ClassArguments[i]) is not { } closed) return null;
+                classArguments[i] = closed;
+            }
+            for (int i = 0; i < methodArguments.Length; i++)
+            {
+                if (Inflate(open.MethodArguments[i]) is not { } closed) return null;
+                methodArguments[i] = closed;
+            }
+            return new SMethod(open.Method, new MethodInst { SpecIndex = -1, Method = open.Method, ClassArguments = classArguments, MethodArguments = methodArguments });
         }
     }
 
@@ -1863,6 +1877,7 @@ public sealed partial class HirBuilder
                 int klassAt = (twoPointers ? 4 : 3) * _ptr;
                 TypeSig[] classArguments = method.Inst?.ClassArguments ?? [];
                 if (size == _ptr && (a.Offset == 0 || (twoPointers && a.Offset == _ptr))) return new PMethodCode(method);
+                if (!NoSharedGenerics && size == _ptr && a.Offset == (twoPointers ? 2 : 1) * _ptr) return new PInvokerOf(method);
                 if (a.Offset == klassAt)
                     return new PKlassOf(classArguments.Length != 0 ? _m.Sigs.GenericInst(method.Method.DeclaringType, classArguments) : method.Method.DeclaringType.Sig);
                 if (a.Offset == klassAt + 3 * _ptr && method.Inst is { MethodArguments.Length: > 0 } inst)
@@ -2377,6 +2392,8 @@ public sealed partial class HirBuilder
                 return new SKlass(of.Type);
             case PMethodCode code:
                 return new SMethodCode(code.Method.Method, code.Method.Inst);
+            case PInvokerOf invoker:
+                return new SInvoker(invoker.Method.Method, invoker.Method.Inst);
             case PRgctx table:
                 return table.Context;
             case PRgctxItem entry:
@@ -2523,6 +2540,9 @@ public sealed partial class HirBuilder
         // argument stays where it is.
         if (!NoSharedGenerics && (IsFrameAddress(n.In[0], out _) || IsHomeAddress(n.In[0])) && valueNode.Op == Op.Param && Peek(valueNode) is SSharedArg) return;
         if (!NoSharedGenerics && AllocaStore(n)) return;
+        // (Where room for a boxed T is, kept on the stack for the runtime's constrained call: no value of the program's.)
+        if (!NoSharedGenerics && AllocaShaped(valueNode) && IsFrameAddress(n.In[0], out _) && Peek(valueNode) is SAlloca { Boxed: true }) return;
+        if (!NoSharedGenerics && InvokerArgumentStore(n)) return;
         int size = valueNode.Type.Bytes();
         // A class written to stack memory is the header of a value boxed in place. Where that memory is a typed
         // struct, the struct is another lifetime of the same bytes.
@@ -2833,8 +2853,11 @@ public sealed partial class HirBuilder
 
     private Sem AddSem(Node n)
     {
-        if (!NoSharedGenerics && n.In[1].IsConst && AllocaShaped(n.In[0]) && Eval(n.In[0]) is SAlloca room) return new SAlloca(room.Type, room.At, room.Offset + IrBuilder.SImm(n.In[1]));
+        if (!NoSharedGenerics && n.In[1].IsConst && AllocaShaped(n.In[0]) && Eval(n.In[0]) is SAlloca room)
+            return new SAlloca(room.Type, room.At, room.Offset + IrBuilder.SImm(n.In[1]), room.Boxed);
         if (!NoSharedGenerics && n.In[1].IsConstValue(15) && SizeRead(n.In[0]) && SharedSizeOf(n.In[0]) is { } rounded) return new SRoundingSize(rounded);
+        if (!NoSharedGenerics && n.In[1].IsConstValue(2 * _ptr) && SizeRead(n.In[0]) && SharedSizeOf(n.In[0]) is { } boxedOf) return new SBoxedSize(boxedOf);
+        if (!NoSharedGenerics && n.In[1].IsConstValue(15) && BoxedSizeOf(n.In[0]) is { } roundedBox) return new SRoundingSize(roundedBox, boxed: true);
         if (!NoSharedGenerics && n.In[1].IsConst && FieldRecordShaped(n.In[0]) && Eval(n.In[0]) is SClassField field && IrBuilder.SImm(n.In[1]) % _p.Klass.FieldInfoSize == 0)
         {
             int index = field.Index + (int)(IrBuilder.SImm(n.In[1]) / _p.Klass.FieldInfoSize);
@@ -2861,7 +2884,7 @@ public sealed partial class HirBuilder
                     return new SRef(loc.Location, loc.Type);
                 case PUnboxed u when u.Offset == 0:
                     return new SUnboxed(u.Object);
-                case PArrayLength or PObjKlass or PInternal or PVTable or PStatics or PKlassOf or PMethodCode or PRgctx or PRgctxItem:
+                case PArrayLength or PObjKlass or PInternal or PVTable or PStatics or PKlassOf or PMethodCode or PInvokerOf or PRgctx or PRgctxItem:
                     return SJunk.Instance;
             }
             if (a.BaseSem is SVal { Type: PrimitiveSig { Element: Il2CppTypeEnum.I or Il2CppTypeEnum.U } }) return BinarySem(n);

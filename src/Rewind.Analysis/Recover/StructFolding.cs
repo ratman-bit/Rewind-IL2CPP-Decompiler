@@ -26,6 +26,8 @@ internal static class StructFolding
     {
         if (Disabled) return;
         bool any = false;
+        // (Before the runs of fields: a union stored whole is one field of what holds it.)
+        if (!NoUnionMemberCopies && UnionMemberCopies(method, program)) any = true;
         foreach (HBlock block in method.Blocks)
         {
             // Inner structs first: folding "a.p.x = ..; a.p.y = .." into "a.p = .." is what lets "a" fold next.
@@ -1226,6 +1228,62 @@ internal static class StructFolding
     }
 
     private static readonly bool NoByteCopies = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_BYTE_COPIES") != null;
+    private static readonly bool NoUnionMemberCopies = Environment.GetEnvironmentVariable("REWIND_NO_UNION_MEMBER_COPIES") != null;
+
+    /// <summary>
+    /// The member of a union struct that lies over all of it ("rgba" of a Color32), stored from the same member of
+    /// another struct of that type - directly or through a variable read before: the struct copied whole
+    /// ("d.c = s.c"). Read back from a wide copy, a union travels as that member (see HirBuilder.Leaves); the member
+    /// is the struct's own business (Color32's is private), the copy is not. Where the source may change between
+    /// the read and the store, it is taken whole where it was read ("v = s.c; ...; d.c = v").
+    /// </summary>
+    private static bool UnionMemberCopies(HMethod method, ProgramAnalysis program)
+    {
+        bool any = false;
+        Usage usage = Usage.Of(method);
+        foreach (HBlock block in method.Blocks)
+        {
+            List<HStmt> s = block.Statements;
+            for (int i = 0; i < s.Count; i++)
+            {
+                if (s[i] is not HAssign { Target: HField { Object: { } place, Field: var member } target, Value: var value } || member.IsStatic) continue;
+                if (place.Type is not { } type || !IsStruct(type) || !ReferenceEquals(type.Definition, member.DeclaringType) || !Overlaid(program, type)) continue;
+                TypeLayout layout = program.Layouts.Of(type);
+                if (!layout.Known || program.Layouts.FieldExactly(type, 0, layout.Size) is not { } whole || !ReferenceEquals(whole.Field, member)) continue;
+                int readAt = -1;
+                if (value is HLocal { Variable: var temp } && usage.IsTemp(temp))
+                {
+                    for (int k = i - 1; k >= 0 && readAt < 0; k--)
+                        if (s[k] is HAssign { Target: HLocal { Variable: var set } } && ReferenceEquals(set, temp))
+                            readAt = k;
+                    if (readAt < 0) continue;
+                    value = ((HAssign)s[readAt]).Value;
+                }
+                if (value is not HField { Object: { } source, Field: var from } || !ReferenceEquals(from, member) || source.Type?.Key != type.Key) continue;
+                // (The struct is read where its member was: moved to the store only where nothing can tell.)
+                if (HirCleanup.Same(source, place)) continue;
+                if (readAt < 0)
+                {
+                    s[i] = new HAssign(place, source) { Address = s[i].Address };
+                }
+                else if (HirBuilder.IsPure(source) && Movable(source, s, readAt, i, null))
+                {
+                    s[i] = new HAssign(place, source) { Address = s[i].Address };
+                    s.RemoveAt(readAt);
+                    i--;
+                }
+                else
+                {
+                    HVar copy = method.NewLocal(type, "s");
+                    s[readAt] = new HAssign(new HLocal(copy) { Type = type }, source) { Address = s[readAt].Address };
+                    s[i] = new HAssign(place, new HLocal(copy) { Type = type }) { Address = s[i].Address };
+                }
+                usage = Usage.Of(method);
+                any = true;
+            }
+        }
+        return any;
+    }
 
     /// <summary>
     /// A struct whose fields lie over one another, copied as its bytes: a run of stores into one struct, each

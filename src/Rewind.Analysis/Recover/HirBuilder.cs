@@ -990,6 +990,7 @@ public sealed partial class HirBuilder
         var cfg = new Cfg(_fn);
         _cfg = cfg;
         PlanAddressSpills();
+        if (!NoSharedGenerics) PlanInvokerArguments();
         PlanSameAddressPhis();
         PlanCaughtSlots();
         FindPieceCopies();
@@ -1492,6 +1493,14 @@ public sealed partial class HirBuilder
                 return virtualPointer;
             case SIsValueType test when IsValueTypeTest(test) is { } asked:
                 return asked;
+            // How many bytes a T takes where shared code keeps one: IL's "sizeof T" (a reference's size for a
+            // reference type, as stack_slot_size gives it).
+            case SSizeOf size:
+                return new HTypeExpr(HTypeOp.SizeOf, size.Type, null) { Type = _int };
+            case SBoxedSize boxed:
+                return new HBinary(HBinaryOp.Add, new HTypeExpr(HTypeOp.SizeOf, boxed.Type, null) { Type = _int }, new HConst(2 * _ptr, _int)) { Type = _int };
+            case SRoundingSize rounding:
+                return new HBinary(HBinaryOp.Add, new HTypeExpr(HTypeOp.SizeOf, rounding.Type, null) { Type = _int }, new HConst(rounding.Boxed ? 15 + 2 * _ptr : 15, _int)) { Type = _int };
             case SLostRegister:
                 Problem(LostRegisterUsed);
                 return new HOpaque("undefined") { Type = TypeForBits(n.Type) };
@@ -1536,6 +1545,12 @@ public sealed partial class HirBuilder
             if (!NoLazyContexts && SameContextRead(phi) is { } context)
             {
                 _sem[phi] = context;
+                continue;
+            }
+            // A T made ready to be handed on: its address, or the reference at that address (see SSharedPassed).
+            if (!NoSharedGenerics && SharedPassedPhi(phi) is { } passed)
+            {
+                _sem[phi] = passed;
                 continue;
             }
             // How much room a T takes off the stack, guarded against overflow (see AllocaType): no value of the

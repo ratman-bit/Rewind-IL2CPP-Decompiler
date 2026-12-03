@@ -673,6 +673,13 @@ public sealed class Il2CppModel
         return (kind, index);
     }
 
+    private MethodInst? ConstrainedMethod(uint encoded)
+    {
+        if (encoded == 0) return null;
+        var (method, inst) = DecodeVTableEntry(encoded);
+        return inst ?? (method != null ? new MethodInst { SpecIndex = -1, Method = method, ClassArguments = [], MethodArguments = [] } : null);
+    }
+
     public (MethodDef? Method, MethodInst? Inst) DecodeVTableEntry(uint encoded)
     {
         var (kind, index) = DecodeUsageToken(encoded, Version);
@@ -753,7 +760,9 @@ public sealed class Il2CppModel
                             RawRgctxEntry e = module.Rgctxs[range.Start + i];
                             items[i] = e.Kind switch
                             {
-                                RgctxKind.Type or RgctxKind.Class or RgctxKind.Array or RgctxKind.Constrained => new RgctxItem(e.Kind, TypeAt(e.Index), null),
+                                RgctxKind.Type or RgctxKind.Class or RgctxKind.Array => new RgctxItem(e.Kind, TypeAt(e.Index), null),
+                                // (The type a call is constrained to, and the method called: encoded as a vtable entry is.)
+                                RgctxKind.Constrained => new RgctxItem(e.Kind, TypeAt(e.Index), ConstrainedMethod(e.EncodedMethod)),
                                 RgctxKind.Method => new RgctxItem(e.Kind, null, e.Index >= 0 && e.Index < MethodInsts.Length ? MethodInsts[e.Index] : null),
                                 _ => new RgctxItem(e.Kind, null, null),
                             };

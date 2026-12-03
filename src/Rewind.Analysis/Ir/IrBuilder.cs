@@ -157,6 +157,26 @@ public sealed class IrBuilder(Function fn)
                 };
                 return Const(a.Type, r);
             }
+            // "((a + k) << 32) >> c", signed, c up to 32: the 32-bit sum, sign-extended, moved up by 32 - c - how
+            // AArch64 code makes "(long)(n - 1) * 8" ("lsl #32", "sub #1, lsl #32", "asr #29"): the offset of
+            // an array's last element.
+            if (op == Op.ShrS && a.Type == VT.I64 && c <= 32 && !NoShiftedSums)
+            {
+                Node sum = a;
+                long k = 0;
+                if (sum.Op == Op.Add && sum.In[1].IsConst && (sum.In[1].UImm & 0xFFFFFFFF) == 0)
+                {
+                    k = SImm(sum.In[1]) >> 32;
+                    sum = sum.In[0];
+                }
+                if (sum.Op == Op.Shl && sum.In[1].IsConst && sum.In[1].UImm == 32)
+                {
+                    Node low = Trunc(sum.In[0], VT.I32);
+                    if (k != 0) low = Add(low, Const(VT.I32, k));
+                    Node wide = SExt(low, VT.I64);
+                    return c == 32 ? wide : Shift(Op.Shl, wide, Const(VT.I8, 32 - c));
+                }
+            }
             count = Const(VT.I8, c);
         }
         return Raw(op, a.Type, a, count);
@@ -309,6 +329,7 @@ public sealed class IrBuilder(Function fn)
     internal static readonly bool NoSumHalves = Environment.GetEnvironmentVariable("REWIND_NO_SUM_HALVES") != null;
     private static readonly bool NoBottomMasks = Environment.GetEnvironmentVariable("REWIND_NO_BOTTOM_MASKS") != null;
     private static readonly bool NoShiftedOut = Environment.GetEnvironmentVariable("REWIND_NO_SHIFTED_OUT") != null;
+    private static readonly bool NoShiftedSums = Environment.GetEnvironmentVariable("REWIND_NO_SHIFTED_SUMS") != null;
 
     /// <summary>
     /// Is "low" the bottom 32 bits of the 64-bit "whole"? Narrowing moves inside sums and the like when it is

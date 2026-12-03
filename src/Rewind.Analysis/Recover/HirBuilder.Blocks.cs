@@ -293,6 +293,7 @@ public sealed partial class HirBuilder
     private bool TryEmitCopy(Node toAddress, Node fromAddress, int size, ulong address, bool quiet)
     {
         Place? to = BlockPlace(toAddress, size, null), from = BlockPlace(fromAddress, size, null);
+        if (!NoFrameRuns && FrameRunCopy(toAddress, fromAddress, to, from, size, address)) return true;
         // Fields of a struct copied in a run to untyped stack memory (a large struct moved by several copies, the middle
         // of it by memcpy), or back: the stack memory is that struct, from where its first byte would be - in the next
         // build (see RefineFrameTypes).
@@ -377,6 +378,86 @@ public sealed partial class HirBuilder
 
     private static readonly bool NoRawStructCopies = Environment.GetEnvironmentVariable("REWIND_NO_RAW_STRUCT_COPIES") != null;
     private static readonly bool NoPartialCopyTypes = Environment.GetEnvironmentVariable("REWIND_NO_PARTIAL_COPY_TYPES") != null;
+    private static readonly bool NoFrameRuns = Environment.GetEnvironmentVariable("REWIND_NO_FRAME_RUNS") != null;
+
+    /// <summary>Stack memory holding a run of a struct's fields copied there whole: the struct, where the run starts, and a variable per field.</summary>
+    private readonly Dictionary<int, (TypeSig Type, int Offset, int Size, List<HVar> Fields)> _frameRuns = [];
+
+    /// <summary>
+    /// A run of a struct's fields parked in untyped stack memory and taken out again later - a large struct put
+    /// together anew from the pieces of another, the pieces held on the stack in between: the memory is a variable
+    /// per field, read when the run is copied in and written out where it is copied out. Only where nothing but
+    /// such whole copies touches that memory.
+    /// </summary>
+    private bool FrameRunCopy(Node toAddress, Node fromAddress, Place? to, Place? from, int size, ulong address)
+    {
+        // In: from a run of fields to stack memory of no type.
+        if (to == null && RunOf(from) is { } source && StackOffsetOf(toAddress, 0) is int parkAt && OnlyCopiesTouch(parkAt, size))
+        {
+            var values = new List<HExpr>();
+            if (!FieldsIn(source.Owner, source.Type, source.Offset, size, values) || values.Any(v => v.Type == null)) return false;
+            var fields = new List<HVar>();
+            foreach (HExpr value in values)
+            {
+                HVar held = _h.NewLocal(value.Type!, "r");
+                Emit(new HAssign(new HLocal(held) { Type = held.Type }, value), address);
+                fields.Add(held);
+            }
+            _frameRuns[parkAt] = (source.Type, source.Offset, size, fields);
+            return true;
+        }
+        // Out: from such memory to the same run of a struct of the same type.
+        if (from == null && StackOffsetOf(fromAddress, 0) is int heldAt && _frameRuns.TryGetValue(heldAt, out var run) && run.Size == size &&
+            RunOf(to) is { } target && target.Type.Key == run.Type.Key && target.Offset == run.Offset)
+        {
+            var places = new List<HExpr>();
+            if (!FieldsIn(target.Owner, target.Type, target.Offset, size, places) || places.Count != run.Fields.Count) return false;
+            for (int i = 0; i < places.Count; i++) Emit(new HAssign(places[i], new HLocal(run.Fields[i]) { Type = run.Fields[i].Type }), address);
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Whether the stack memory [offset, offset + size) is touched by nothing but whole copies of it (memcpy of
+    /// exactly that many bytes from or to its first byte).
+    /// </summary>
+    private bool OnlyCopiesTouch(int offset, int size)
+    {
+        bool Inside(Node address) => StackOffsetOf(address, 0) is int at && at < offset + size && offset < at + 8;
+        foreach (Block b in _fn.Blocks)
+            foreach (Node n in b.Nodes)
+            {
+                if (n.Dead) continue;
+                if (n.Op is Op.Load or Op.Store)
+                {
+                    // (Zeros stored there - the clearing of a struct local the method begins with - are the default the
+                    // variables per field start with as well.)
+                    if (n.Op == Op.Store && n.In[1].IsConst && n.In[1].UImm == 0 && Inside(n.In[0])) continue;
+                    if (Inside(n.In[0]) || (n.Op == Op.Store && Inside(n.In[1]))) // (or its address kept somewhere)
+                    {
+                        if (Environment.GetEnvironmentVariable("REWIND_COPY_DEBUG") != null) Console.Error.WriteLine($"[run {offset} {size}] touched by %{n.Id} {n.Op} @0x{n.Addr:X}");
+                        return false;
+                    }
+                    continue;
+                }
+                if (n.Op is not (Op.Call or Op.TailCall)) continue;
+                var op = BlockCopies.Of(n, _p.Helpers, tail: true);
+                bool copy = op is { IsCopy: true } whole && whole.Bytes == size;
+                // (A clearing with zeros: as above.)
+                if (op is { IsCopy: false } fill && fill.Operand.IsConst && fill.Operand.UImm == 0 && n.In.Where(Inside).All(i => ReferenceEquals(i, fill.Destination))) continue;
+                foreach (Node input in n.In)
+                {
+                    if (!Inside(input)) continue;
+                    if (!copy || StackOffsetOf(input, 0) != offset)
+                    {
+                        if (Environment.GetEnvironmentVariable("REWIND_COPY_DEBUG") != null) Console.Error.WriteLine($"[run {offset} {size}] handed to %{n.Id} @0x{n.Addr:X}");
+                        return false;
+                    }
+                }
+            }
+        return true;
+    }
 
     /// <summary>
     /// The place found for the raw side of a copy: nothing, or the first number read through the pointer - never a

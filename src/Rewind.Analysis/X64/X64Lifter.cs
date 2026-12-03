@@ -98,6 +98,7 @@ public sealed class X64Lifter : IMachineLifter
     }
 
     // Exception handling: the synthetic blocks and what they stand for.
+    private static readonly bool NoStaleContinuationStates = Environment.GetEnvironmentVariable("REWIND_NO_STALE_CONTINUATION_STATES") != null;
     private readonly Dictionary<Block, int> _gates = [];
     private readonly Dictionary<Block, (int Region, CxxHandler Handler, List<int> Lost)> _landings = [];
     /// <summary>Copies of registers kept for handlers (see ThrowTimeRegisters): what to copy before each call, and what the landings read.</summary>
@@ -527,17 +528,30 @@ public sealed class X64Lifter : IMachineLifter
         // Only calls can raise an exception, and the state table is exact only at calls: the state of a call
         // decides whether its block is protected. Blocks without calls go wherever the structure needs them.
         // Code lifted in place from a call has the state of that call.
+        // Where a catch goes on is outside its try statement, whatever the state table says there: MSVC updates the
+        // state only before calls that can raise an exception, so a call it knows cannot (a small helper of the
+        // runtime) at the start of that code may still carry the try's state.
+        var continuedBy = new Dictionary<ulong, List<int>>();
+        for (int t = 0; t < count && !NoStaleContinuationStates; t++)
+            foreach (CxxHandler h in eh.TryBlocks[t].Handlers)
+                foreach (ulong c in h.Continuations)
+                {
+                    if (!continuedBy.TryGetValue(c, out List<int>? tries)) continuedBy[c] = tries = [];
+                    tries.Add(t);
+                }
         var callStates = new Dictionary<Block, List<int>>();
         foreach (Block b in parentBlocks)
         {
             if (!rawOf.TryGetValue(b, out RawBlock? raw)) continue;
             bool inlined = _inlineSite.TryGetValue(b, out ulong siteAddress);
+            List<int>? continuing = continuedBy.GetValueOrDefault(b.Start);
             foreach (Instruction ins in raw.Instructions)
             {
                 if (ins.FlowControl is not (FlowControl.Call or FlowControl.IndirectCall)) continue;
                 if (raw.End == BlockEnd.InlinedCall && ins.IP == raw.Instructions[^1].IP) continue; // stands for the pasted code
                 ulong at = inlined ? siteAddress : ins.IP;
                 int before = eh.StateAt(at), after = inlined ? before : eh.StateAt(ins.NextIP);
+                if (continuing != null && !inlined && continuing.Any(t => Covers(t, before))) continue;
                 if (before != after) return Fail("a call sits on a state boundary");
                 if (!callStates.TryGetValue(b, out List<int>? list)) callStates[b] = list = [];
                 if (!list.Contains(before)) list.Add(before);

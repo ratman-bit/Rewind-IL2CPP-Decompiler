@@ -148,6 +148,7 @@ public static class HirCleanup
     {
         var assigned = new Dictionary<HVar, (HBlock Block, int Index, HConst Value)?>();
         var excluded = new HashSet<HVar>();
+        bool escapes = false;
         foreach (HTryRegion r in method.TryRegions.Values) excluded.Add(r.Exception);
         foreach (HBlock block in method.Blocks)
             for (int i = 0; i < block.Statements.Count; i++)
@@ -164,8 +165,14 @@ public static class HirCleanup
                     if (x is HAddressOf { Target: HLocal { Variable: var taken } }) excluded.Add(taken);
                     else if (x is HCall { This: HLocal { Variable: var receiver } }) excluded.Add(receiver);
                     else if (x is HField { Object: HLocal { Variable: var owner } }) excluded.Add(owner);
+                    // An address of the stack handed to a call as data (a gap): whatever lives there may be written
+                    // through it, a local the recovery made of a stack slot among them.
+                    else if (x is HCall call && call.Arguments.Any(a => a is HOpaque { Text: "frame" }) ||
+                             x is HOpaque { Text: var called } opaque && called.StartsWith("call", StringComparison.Ordinal) && opaque.Operands.Any(a => a is HOpaque { Text: "frame" }))
+                        escapes = true;
                 });
             }
+        if (escapes) return false;
         var candidates = assigned.Where(kv => kv.Value != null && !excluded.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value!.Value);
         if (candidates.Count == 0) return false;
         Dictionary<HBlock, HashSet<HBlock>>? dominators = null;

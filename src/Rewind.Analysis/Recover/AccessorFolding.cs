@@ -264,6 +264,8 @@ public static class AccessorFolding
         };
     }
 
+    private static readonly bool NoStaticPropertyParts = Environment.GetEnvironmentVariable("REWIND_NO_STATIC_PROPERTY_PARTS") != null;
+
     public static void Run(HMethod method, ProgramAnalysis program)
     {
         AccessorIndex index = program.Accessors;
@@ -404,14 +406,18 @@ public static class AccessorFolding
         }
         bool PropertyParts(HBlock block, int i)
         {
-            if (AccessorIndex.NoPropertyParts || block.Statements[i] is not HAssign { Target: HField { Object: HField { Object: { } owner } inner } } ||
-                Nameable(inner.Field) || inner.Type is not { IsValueType: true } partsType || owner is not (HLocal or HArg or HField) ||
+            // (A static property too - "Settings.Current.name = ..." - where the method can call its setter.)
+            if (AccessorIndex.NoPropertyParts || block.Statements[i] is not HAssign { Target: HField { Object: HField inner } } ||
+                (inner.Object == null ? (NoStaticPropertyParts || !inner.Field.IsStatic) : inner.Object is not (HLocal or HArg or HField)) ||
+                Nameable(inner.Field) || inner.Type is not { IsValueType: true } partsType ||
                 index.GetterOf(inner.Field) is not { } getter || index.SetterOf(inner.Field) is not { } setter ||
-                ReferenceEquals(getter, current) || ReferenceEquals(setter, current)) return false;
+                ReferenceEquals(getter, current) || ReferenceEquals(setter, current) ||
+                (inner.Object == null && (!InlineFolding.IsAccessible(getter, current) || !InlineFolding.IsAccessible(setter, current)))) return false;
+            HExpr? owner = inner.Object;
             int end = i;
             var parts = new List<(HField Part, HExpr Value)>();
-            while (end < block.Statements.Count && block.Statements[end] is HAssign { Target: HField { Object: HField { Object: { } o } f } part, Value: var value } &&
-                   ReferenceEquals(f.Field, inner.Field) && Same(o, owner) && part.Field is { IsStatic: false })
+            while (end < block.Statements.Count && block.Statements[end] is HAssign { Target: HField { Object: HField f } part, Value: var value } &&
+                   ReferenceEquals(f.Field, inner.Field) && (owner == null ? f.Object == null : f.Object != null && Same(f.Object, owner)) && part.Field is { IsStatic: false })
             {
                 if (Mentions(value, inner.Field)) return false; // reads what the run writes: left as it is
                 parts.Add((part, value));
@@ -426,12 +432,12 @@ public static class AccessorFolding
             {
                 new HAssign(Copy(), whole
                     ? new HTypeExpr(HTypeOp.Default, partsType, null) { Type = partsType }
-                    : new HCall { Method = getter, DeclaringType = declaring, This = Owner(owner), Arguments = [], Virtual = getter.IsVirtual, Type = partsType })
+                    : new HCall { Method = getter, DeclaringType = declaring, This = owner == null ? null : Owner(owner), Arguments = [], Virtual = getter.IsVirtual, Type = partsType })
                 { Address = block.Statements[i].Address },
             };
             foreach (var (part, value) in parts)
                 rebuilt.Add(new HAssign(new HField { Field = part.Field, Object = Copy(), DeclaringType = part.DeclaringType, Type = part.Type }, Read(value)) { Address = block.Statements[i].Address });
-            rebuilt.Add(new HEval(new HCall { Method = setter, DeclaringType = declaring, This = Owner(owner), Arguments = [Copy()], Virtual = setter.IsVirtual, Type = setter.ReturnType })
+            rebuilt.Add(new HEval(new HCall { Method = setter, DeclaringType = declaring, This = owner == null ? null : Owner(owner), Arguments = [Copy()], Virtual = setter.IsVirtual, Type = setter.ReturnType })
                 { Address = block.Statements[end - 1].Address });
             block.Statements.RemoveRange(i, end - i);
             block.Statements.InsertRange(i, rebuilt);

@@ -1228,6 +1228,8 @@ public sealed partial class HirBuilder
     /// multiples: compilers build "array + 0x30 + i * 24" in steps such as (i + 2) * 3 * 8, and only the
     /// expanded form shows which element and which field that is.
     /// </summary>
+    private static readonly bool NoSinglePartBases = Environment.GetEnvironmentVariable("REWIND_NO_SINGLE_PART_BASES") != null;
+
     private AddressParts Decompose(Node address)
     {
         // (The lists are kept for the next address: it is split thousands of times a method. One taken while an
@@ -1309,6 +1311,11 @@ public sealed partial class HirBuilder
                 offset += past;
             }
             else s = Eval(node);
+            // A word of a struct in a register that is all one reference (the first field of a tuple returned in
+            // x0 and x1): that reference.
+            if (!NoSinglePartBases && s is SParts { Parts: [{ Offset: 0 } only] } && only.Size == _ptr &&
+                (IsReference(only.Value.Type) || only.Value.Type is PointerSig or ByRefSig))
+                s = new SVal(only.Value);
             if (!IsPointerLike(s) && !(s is SVal { Type: { } wrapper } && IsReferenceWrapper(wrapper)) &&
                 !(!NoPointerScalars && s is SVal { Type: { } onePointer, Expr: var held } && IsStructType(onePointer) && ScalarOf(held, _ptr * 8) is { Type: PointerSig })) continue;
             baseNode = node;

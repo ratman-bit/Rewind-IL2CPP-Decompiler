@@ -49,6 +49,18 @@ internal static class LiftLab
                 matched = library.Match(index, model.Image, context.FunctionStarts.Where(a => !context.IsManaged(a)), out var report,
                     context.FunctionStarts.Where(context.IsManaged));
                 Console.WriteLine($"helpers from {Path.GetFileName(symbolsPath)}: {report}");
+                // (As the decompiler does with a folder of libraries: the C runtime's math functions this one lacks,
+                // from the others next to it.)
+                var others = new List<Rewind.Analysis.Runtime.HelperLibrary>();
+                foreach (string other in Directory.GetFiles(Path.GetDirectoryName(Path.GetFullPath(symbolsPath))!, "*.sig"))
+                {
+                    if (string.Equals(Path.GetFullPath(other), Path.GetFullPath(symbolsPath), StringComparison.OrdinalIgnoreCase)) continue;
+                    var loaded = Rewind.Analysis.Runtime.HelperLibrary.Load(other);
+                    if (loaded.Arch == library.Arch && loaded.Platform == library.Platform) others.Add(loaded);
+                }
+                int borrowed = Rewind.Analysis.Runtime.HelperDiscovery.BorrowMath(matched, others, index, model.Image,
+                    context.FunctionStarts.Where(a => !context.IsManaged(a)).ToArray(), context.FunctionStarts.Where(context.IsManaged));
+                if (borrowed != 0) Console.WriteLine($"helpers: {borrowed} math functions of the C runtime found by other libraries");
             }
             // (As the decompiler does: functions named by the stubs they are called through.)
             int stubs = Rewind.Analysis.Runtime.HelperDiscovery.AddImportStubs(model.Image, matched);

@@ -3001,6 +3001,11 @@ public sealed partial class HirBuilder
                 return new PBits(FrameVar(start, type), offset - start, size);
             return new PUnknown("partial access to a scalar local");
         }
+        // Eight bytes moved where untyped stack memory is followed by a typed object that begins inside them (a
+        // struct's last eight bytes copied out in one go - a byte field and the TickTimer after it - and the code
+        // then works on the TickTimer alone): the typed object takes its bytes, and the bytes before it are a
+        // variable of their own. Moved as one number, the typed object would never be written.
+        if (!NoStraddledObjects && size == 8 && StraddledObjects(offset, size) is { } straddled) return straddled;
         // An untyped slot accessed at several widths is one variable (see PlanRawCells).
         foreach (var (start, width) in _rawCells)
         {
@@ -3013,5 +3018,70 @@ public sealed partial class HirBuilder
         if (size <= 0) size = 8;
         TypeSig raw = size switch { 1 => _byte, 2 => _short, 4 => _int, _ => _long };
         return new PLocation(new HLocal(FrameVar(offset, raw)) { Type = raw }, raw);
+    }
+
+    private static readonly bool NoStraddledObjects = Environment.GetEnvironmentVariable("REWIND_NO_STRADDLED_OBJECTS") != null;
+
+    /// <summary>
+    /// [offset, offset + size) of untyped stack memory, when typed objects begin inside it and lie wholly inside it:
+    /// their fields where they are, and the bytes around them as variables of their own (four, two or one bytes
+    /// each, as aligned). Null when no typed object begins inside, one reaches past the end, or the bytes are a cell
+    /// accessed at several widths.
+    /// </summary>
+    private PParts? StraddledObjects(int offset, int size)
+    {
+        var inside = new List<(int Start, TypeSig Type, int Size)>();
+        foreach (var (start, type) in _frameTypes)
+        {
+            int extent = Math.Max(1, _p.Layouts.SizeOf(type).Size);
+            if (start + extent <= offset || start >= offset + size) continue;
+            // (One that begins at or before the first byte is FramePlace's to resolve.)
+            if (start <= offset) return null;
+            // (A struct that goes on past the last byte: its fields among these bytes - the x of a Quaternion
+            // whose y, z and w are written after.)
+            if (start + extent > offset + size)
+            {
+                if (!IsStructType(type)) return null;
+                extent = offset + size - start;
+            }
+            inside.Add((start, type, extent));
+        }
+        if (inside.Count == 0) return null;
+        foreach (var (cell, width) in _rawCells)
+            if (cell < offset + size && offset < cell + width) return null;
+        inside.Sort((a, b) => a.Start.CompareTo(b.Start));
+        var leaves = new List<Part>();
+        var gaps = new List<(int At, int Width)>();
+        void Gap(int from, int to)
+        {
+            for (int at = from; at < to;)
+            {
+                int width = to - at >= 4 && at % 4 == 0 ? 4 : to - at >= 2 && at % 2 == 0 ? 2 : 1;
+                gaps.Add((at, width));
+                at += width;
+            }
+        }
+        int cursor = offset;
+        foreach (var (start, type, extent) in inside)
+        {
+            if (start < cursor) return null; // typed objects over each other
+            Gap(cursor, start);
+            var local = new HLocal(FrameVar(start, type)) { Type = type };
+            if (IsStructType(type))
+            {
+                if (!Leaves(local, type, 0, extent, start - offset, leaves)) return null;
+            }
+            else leaves.Add(new Part(start - offset, extent, local));
+            cursor = start + extent;
+        }
+        Gap(cursor, offset + size);
+        // (The variables of the bytes around only now: where the objects cannot be taken apart, they are not made.)
+        foreach (var (at, width) in gaps)
+        {
+            TypeSig raw = width switch { 1 => _byte, 2 => _short, _ => _int };
+            leaves.Add(new Part(at - offset, width, new HLocal(FrameVar(at, raw)) { Type = raw }));
+        }
+        leaves.Sort((a, b) => a.Offset.CompareTo(b.Offset));
+        return new PParts(leaves, size);
     }
 }

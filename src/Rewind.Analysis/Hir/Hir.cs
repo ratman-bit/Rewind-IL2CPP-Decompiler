@@ -371,9 +371,12 @@ public static class HirPrinter
         sb.Append(string.Join(", ", m.Method.Parameters.Select((p, i) => p.Type.ShortName + " " + ParameterName(m.Method, i)))).AppendLine(")");
         foreach (HVar v in m.Locals) sb.AppendLine($"    {v.Type.ShortName} {v.Name};");
         foreach (HTryRegion r in m.TryRegions.Values.OrderBy(r => r.Index))
+        {
+            string within = r.Outer < 0 ? "" : $" (inside the {((r.Outer & 1) == 0 ? "try" : "handler")} of {r.Outer >> 1})";
             sb.AppendLine(r.Finally
-                ? $"    try {r.Index}: starts at {r.Entry}, finally at {r.HandlerEntry}"
-                : $"    try {r.Index}: starts at {r.Entry}, catch (Exception {r.Exception.Name}) at {r.HandlerEntry}");
+                ? $"    try {r.Index}: starts at {r.Entry}, finally at {r.HandlerEntry}{within}"
+                : $"    try {r.Index}: starts at {r.Entry}, catch (Exception {r.Exception.Name}) at {r.HandlerEntry}{within}");
+        }
         foreach (HBlock b in m.Blocks)
         {
             string part = (b.Scope & 1) == 0 ? "try" : m.TryRegions.TryGetValue(b.Scope >> 1, out HTryRegion? region) && region.Finally ? "finally" : "catch";

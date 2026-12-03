@@ -28,6 +28,7 @@ public sealed partial class A64Lifter
     private static readonly bool NoLateTryStarts = Environment.GetEnvironmentVariable("REWIND_NO_LATE_TRY_STARTS") != null;
     private static readonly bool NoPadCopies = Environment.GetEnvironmentVariable("REWIND_NO_PAD_COPIES") != null;
     private static readonly bool NoEnclosingRegions = Environment.GetEnvironmentVariable("REWIND_NO_ENCLOSING_REGIONS") != null;
+    private static readonly bool NoSharedEntryGates = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_ENTRY_GATES") != null;
     private static readonly bool EhDebug = Environment.GetEnvironmentVariable("REWIND_EH_DEBUG") != null;
     /// <summary>Addresses where a try statement begins inside what would be one block: blocks are cut there (see Lift).</summary>
     private readonly HashSet<ulong> _lateStarts = [], _newStarts = [];
@@ -249,6 +250,9 @@ public sealed partial class A64Lifter
         // what they set before joining it is lost - unless the main pad sets it alike.
         var dropped = new HashSet<Block>();
         var padLost = new SortedSet<int>[count];
+        // Per region, the pads entered on their own (the main pad first), where some leave values of their own.
+        var keptPads = new Dictionary<int, List<int>>();
+        Dictionary<Block, ulong>? functionLive = null;
         for (int t = 0; t < count; t++)
         {
             padLost[t] = [];
@@ -269,6 +273,36 @@ public sealed partial class A64Lifter
             {
                 // A copy of the main pad's own code sets up every register as the main pad does.
                 bool copy = !NoPadCopies && CopyOfPad(blockAt[pads[other]], blockAt[pads[primary[t]]], main, rawOf, EndsCatch);
+                // Where the other pad's own code sets a register the main pad's own code sets with another instruction,
+                // what matters is what the two leave in the registers the code they share reads. (Elsewhere the
+                // other pad's code is dropped as it always was.)
+                bool setsDifferently = !copy && reach[other].Where(b => !main.Contains(b)).Any(b => rawOf[b].Instructions.Any(ins =>
+                    !ins.IsCall && WrittenVariables(ins).Any(v => mainWrites.TryGetValue(v, out uint word) && word != ins.Word)));
+                if (setsDifferently && !NoJoinLiveness)
+                {
+                    var lostHere = new SortedSet<int>();
+                    functionLive ??= FunctionLiveIn(rawOf, address =>
+                    {
+                        foreach (CallSite site in table.CallSites)
+                            if (address >= site.Start && address < site.End)
+                                return site.LandingPad != 0 && blockAt.TryGetValue(CanonicalPad(site.LandingPad), out Block? landsAt) ? landsAt : null;
+                        return null;
+                    });
+                    if (PadsDiffer(main, reach[other], blockAt[pads[primary[t]]], blockAt[pads[other]], rawOf, functionLive, lostHere) is { } differ)
+                    {
+                        // A pad that leaves its own values: kept, its code run where the exception came through it -
+                        // which the region's way in learns from a number stored before each of its calls (see LiftLanding).
+                        if (NoPadStates) return Fail("the landing pads of one try region set up registers differently" + (EhDebug ? $" ({differ})" : ""));
+                        if (!keptPads.TryGetValue(t, out List<int>? kept)) keptPads[t] = kept = [primary[t]];
+                        kept.Add(other);
+                        continue;
+                    }
+                    padLost[t].UnionWith(lostHere);
+                    foreach (Block b in reach[other])
+                        if (!main.Contains(b))
+                            dropped.Add(b);
+                    continue;
+                }
                 foreach (Block b in reach[other])
                 {
                     if (main.Contains(b)) continue;
@@ -295,6 +329,9 @@ public sealed partial class A64Lifter
         var walk = new Stack<Block>();
         walk.Push(_fn.Blocks[0]);
         for (int t = 0; t < count; t++) walk.Push(blockAt[pads[primary[t]]]);
+        foreach (List<int> kept in keptPads.Values)
+            foreach (int pad in kept)
+                walk.Push(blockAt[pads[pad]]);
         while (walk.Count > 0)
         {
             Block b = walk.Pop();
@@ -314,6 +351,9 @@ public sealed partial class A64Lifter
             Block pad = blockAt[pads[primary[t]]];
             var work = new Stack<Block>();
             work.Push(pad);
+            if (keptPads.TryGetValue(t, out List<int>? keptHere))
+                foreach (int k in keptHere)
+                    work.Push(blockAt[pads[k]]);
             while (work.Count > 0)
             {
                 Block b = work.Pop();
@@ -469,7 +509,8 @@ public sealed partial class A64Lifter
 
         // Outermost first: a region's code is carved out of the scope its try statement is in.
         var made = new List<(int Region, Block Entry, List<Block> Outside, HashSet<Block> Body)>();
-        foreach (var (t, entry, body) in found.OrderByDescending(f => f.Body.Count))
+        // (Of two with the same code, the one that protects the other's catch is around it.)
+        foreach (var (t, entry, body) in found.OrderByDescending(f => f.Body.Count).ThenByDescending(f => handlerCalls.Any(h => h.Region == f.Region && h.Handler != f.Region)))
         {
             int outer = entry.Scope;
             if (body.Any(b => b.Scope != outer)) return Fail("try regions overlap");
@@ -555,14 +596,17 @@ public sealed partial class A64Lifter
             _fn.Blocks.Add(gate);
             var landing = new Block { Id = _fn.Blocks.Count, Start = pads[primary[t]], End = pads[primary[t]], Scope = 2 * t + 1 };
             _fn.Blocks.Add(landing);
-            foreach (Block p in outside)
+            // (The ways in as they are now: where a region around this one begins at the same block, its gate - made
+            // just before - is what leads in, and the ways in found before lead to that gate.)
+            List<Block> waysIn = NoSharedEntryGates ? outside : entry.Preds.Where(p => !body.Contains(p)).ToList();
+            foreach (Block p in waysIn)
                 for (int i = 0; i < p.Succs.Count; i++)
                     if (ReferenceEquals(p.Succs[i], entry))
                     {
                         p.Succs[i] = gate;
                         gate.Preds.Add(p);
                     }
-            entry.Preds.RemoveAll(outside.Contains);
+            entry.Preds.RemoveAll(waysIn.Contains);
             gate.Succs.Add(landing);
             landing.Preds.Add(gate);
             gate.Succs.Add(entry);
@@ -570,11 +614,51 @@ public sealed partial class A64Lifter
             Block pad = blockAt[pads[primary[t]]];
             landing.Succs.Add(pad);
             pad.Preds.Add(landing);
+            // (Pads kept on their own: the way in goes on to the one the exception came through - see LiftLanding.)
+            if (keptPads.TryGetValue(t, out List<int>? keptOfRegion))
+                foreach (int k in keptOfRegion.Skip(1))
+                {
+                    Block keptPad = blockAt[pads[k]];
+                    landing.Succs.Add(keptPad);
+                    keptPad.Preds.Add(landing);
+                }
             _gates[gate] = t;
             _landings[landing] = (t, selector[t], lost.ToList());
         }
         foreach (var (b, t) in handlerOf) b.Scope = 2 * t + 1;
+
+        // Which pad each call of a region with kept pads unwinds to: stored before the call (see StorePadState).
+        if (keptPads.Count != 0)
+            foreach (Block b in parentBlocks)
+                if (rawOf.TryGetValue(b, out A64Block? raw))
+                    foreach (A64Instruction ins in raw.Instructions)
+                    {
+                        if (!ins.IsCall || IsUnwindCall(ins)) continue;
+                        foreach (CallSite site in table.CallSites)
+                        {
+                            if (ins.Address < site.Start || ins.Address >= site.End) continue;
+                            if (site.Catches && ProtectsProgramCalls(site) && pads.IndexOf(CanonicalPad(site.LandingPad)) is int padOfCall and >= 0 &&
+                                keptPads.TryGetValue(regionOfPad[padOfCall], out List<int>? kept))
+                                _padStates[ins.Address] = (regionOfPad[padOfCall], Math.Max(0, kept.IndexOf(padOfCall)));
+                            break;
+                        }
+                    }
         return true;
+    }
+
+    private static readonly bool NoPadStates = Environment.GetEnvironmentVariable("REWIND_NO_PAD_STATES") != null;
+
+    /// <summary>Call address -> the region and the number of the kept pad its exception goes through (0: the main pad).</summary>
+    private readonly Dictionary<ulong, (int Region, int Pad)> _padStates = [];
+
+    /// <summary>Where a region keeps the number of the pad an exception goes through (a slot of the lifter's own).</summary>
+    private static long PadStateOffset(int region) => ThrowTimeRegisters.SlotOffset(region, 1000);
+
+    /// <summary>Before a call of a region with pads kept on their own: which pad its exception goes through.</summary>
+    private void StorePadState(ulong at)
+    {
+        if (_padStates.Count == 0 || !_padStates.TryGetValue(at, out var state)) return;
+        _b.Store(_b.Add(Var(VarSp), C(VT.I64, PadStateOffset(state.Region))), C(VT.I32, state.Pad));
     }
 
     /// <summary>
@@ -690,6 +774,268 @@ public sealed partial class A64Lifter
     {
         if (!Effects(p, out var readsP, out var writesP) || !Effects(q, out var readsQ, out var writesQ)) return false;
         return !writesP.Overlaps(readsQ) && !writesP.Overlaps(writesQ) && !writesQ.Overlaps(readsP);
+    }
+
+    private static readonly bool NoJoinLiveness = Environment.GetEnvironmentVariable("REWIND_NO_JOIN_LIVENESS") != null;
+
+    /// <summary>
+    /// Whether two landing pads of one region leave different values in a register that the code they share - or
+    /// what follows it - can read (null: they do not; else what differs). Only the code of each pad that leads to
+    /// the shared code counts (not a path that throws). A register only the other pad sets is added to
+    /// <paramref name="lost"/>, as the other pad's own code is dropped; one only the main pad sets, where it can be
+    /// read, differs. Registers no shared code can read before writing them may be set any way.
+    /// </summary>
+    private static string? PadsDiffer(HashSet<Block> main, HashSet<Block> other, Block mainPad, Block otherPad, Dictionary<Block, A64Block> rawOf,
+        Dictionary<Block, ulong> functionLive, SortedSet<int> lost)
+    {
+        var shared = new HashSet<Block>(main);
+        shared.IntersectWith(other);
+        if (shared.Count == 0) return "no shared code";
+        // The own code of each pad that leads into the shared code, in a line (no ways that part and both join).
+        List<Block>? Leading(HashSet<Block> reach, Block pad)
+        {
+            var line = new List<Block>();
+            for (Block b = pad; !shared.Contains(b); )
+            {
+                if (line.Count > 32 || !rawOf.ContainsKey(b)) return null;
+                line.Add(b);
+                var onward = b.Succs.Where(s => reach.Contains(s) && (shared.Contains(s) || Reaches(s, shared, reach))).ToList();
+                if (onward.Count != 1) return null;
+                b = onward[0];
+            }
+            return line;
+        }
+        List<Block>? mainLine = Leading(main, mainPad), otherLine = Leading(other, otherPad);
+        if (mainLine == null || otherLine == null) return "pad code that parts before the shared code";
+        // What the other pad's own code sets that the main pad's does not: lost, as before (its code is dropped).
+        foreach (Block b in other)
+            if (!main.Contains(b))
+                foreach (A64Instruction ins in rawOf[b].Instructions)
+                    if (!ins.IsCall)
+                        foreach (int v in WrittenVariables(ins))
+                            if (!mainLine.Any(m => rawOf[m].Instructions.Any(i => WrittenVariables(i).Contains(v))))
+                                lost.Add(v);
+
+        ulong live = SharedLiveIn(shared, functionLive, mainLine.Count == 0 ? mainPad : mainLine[^1], otherLine.Count == 0 ? otherPad : otherLine[^1]);
+        // SIMD registers: no values are worked out for them; the two must set them with the same instructions.
+        List<A64Instruction> LaneWriters(List<Block> line) =>
+            line.SelectMany(b => rawOf[b].Instructions).Where(i => !i.IsCall && WrittenVariables(i).Any(v => v > 30)).ToList();
+        List<A64Instruction> lanesA = LaneWriters(mainLine), lanesB = LaneWriters(otherLine);
+        if (lanesA.Count != lanesB.Count || lanesA.Zip(lanesB).Any(p => !SameInstruction(p.First, p.Second, branch: false)))
+            return "SIMD registers set differently";
+        Dictionary<int, string>? mainValues = PadValues(mainLine, rawOf), otherValues = PadValues(otherLine, rawOf);
+        if (mainValues == null || otherValues == null) return "pad code not followed";
+        for (int v = 0; v <= 30; v++)
+        {
+            if ((live & (1UL << v)) == 0) continue;
+            string va = mainValues.GetValueOrDefault(v, $"in{v}"), vb = otherValues.GetValueOrDefault(v, $"in{v}");
+            // (What a call leaves in a register it does not return in means nothing: compiled code reads no register
+            // that is junk on one of the ways in. Only calls, taken here to read every argument register, seem to.)
+            if (va == vb || va == Clobbered || vb == Clobbered) continue;
+            return $"x{v}: {vb} / {va}";
+        }
+        return null;
+    }
+
+    private const string Clobbered = "clobbered";
+
+    /// <summary>
+    /// What each general register holds after a pad's own code (straight-line, from the pad's first instruction): an
+    /// expression of what the registers held on entry ("in1" is the clause number), the instructions and the calls
+    /// made. Null where an instruction is not one followed here or the stack pointer changes.
+    /// </summary>
+    private static Dictionary<int, string>? PadValues(List<Block> line, Dictionary<Block, A64Block> rawOf)
+    {
+        var value = new Dictionary<int, string>();
+        string V(int r) => r == A64Instruction.Zr ? "0" : value.TryGetValue(r, out string? s) ? s : $"in{r}";
+        int stores = 0;
+        foreach (A64Instruction ins in line.SelectMany(b => rawOf[b].Instructions))
+        {
+            if (ins.IsBranch) continue;
+            if (ins.IsCall)
+            {
+                // The result of a call is that function of the argument registers; the others it may change are junk.
+                string args = string.Join(",", Enumerable.Range(0, 8).Select(V));
+                string result = $"call {(ins.Op == A64Op.Bl ? $"0x{ins.Target:X}" : V(ins.Rn))}({args}) #{stores}";
+                for (int r = 1; r <= 18; r++) value[r] = Clobbered;
+                value[30] = Clobbered;
+                value[0] = result;
+                stores++;
+                continue;
+            }
+            if (WritesStackPointer(ins)) return null;
+            if (ins.Op is A64Op.Str or A64Op.Stp or A64Op.Stlr or A64Op.St1Lane)
+            {
+                stores++;
+                continue;
+            }
+            ulong reads = GeneralReads(ins);
+            if (reads == (1UL << 31) - 1) return null;
+            // A register copy is the value copied (at either width, for the clause number, which fits in 32 bits).
+            if (ins.Op == A64Op.Orr && !ins.SetFlags && ins.Rn == A64Instruction.Zr && ins.Amount == 0 && ins.Rd <= 30)
+            {
+                string copied = V(ins.Rm);
+                value[ins.Rd] = ins.Is64 || copied == "in1" ? copied : $"w({copied})";
+                continue;
+            }
+            A64Instruction shape = ins;
+            shape.Address = 0;
+            shape.Word = 0;
+            shape.Rd = shape.Rn = shape.Rm = shape.Ra = 0;
+            var operands = new List<string>();
+            for (int r = 0; r <= 30; r++)
+                if ((reads & (1UL << r)) != 0) operands.Add(V(r));
+            if (ins.Op is A64Op.Ldr or A64Op.Ldp && ins.Rn == A64Instruction.Sp) operands.Add("sp");
+            string made = $"{shape}({string.Join(",", operands)})" + (ins.Op is A64Op.Ldr or A64Op.Ldp or A64Op.LdrLit ? $" #{stores}" : "");
+            int k = 0;
+            foreach (int v in WrittenVariables(ins))
+                if (v <= 30)
+                    value[v] = $"{made}.{k++}";
+        }
+        return value;
+    }
+
+    private static bool Reaches(Block from, HashSet<Block> target, HashSet<Block> within)
+    {
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>();
+        work.Push(from);
+        while (work.Count > 0)
+        {
+            Block b = work.Pop();
+            if (target.Contains(b)) return true;
+            if (!seen.Add(b)) continue;
+            foreach (Block s in b.Succs)
+                if (within.Contains(s))
+                    work.Push(s);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The general registers (a mask of x0-x30) each block of the function can read before writing them: worked out
+    /// over all of its code, a protected call also reading what its landing pad can. Where control goes on to code
+    /// not decoded, or the function returns, every register counts as read.
+    /// </summary>
+    private static Dictionary<Block, ulong> FunctionLiveIn(Dictionary<Block, A64Block> rawOf, Func<ulong, Block?> padOfCall)
+    {
+        const ulong All = (1UL << 31) - 1;
+        var liveIn = new Dictionary<Block, ulong>();
+        var blocks = rawOf.Keys.OrderByDescending(b => b.Start).ToList();
+        bool changed = true;
+        for (int round = 0; changed && round < 200; round++)
+        {
+            changed = false;
+            foreach (Block b in blocks)
+            {
+                A64Block raw = rawOf[b];
+                ulong live = 0;
+                if (b.Succs.Count == 0)
+                    live = raw.Instructions.Count != 0 && raw.Instructions[^1].Op is A64Op.Ret or A64Op.Br ? All : 0;
+                foreach (Block s in b.Succs) live |= rawOf.ContainsKey(s) ? liveIn.GetValueOrDefault(s) : All;
+                for (int k = raw.Instructions.Count - 1; k >= 0; k--)
+                {
+                    A64Instruction ins = raw.Instructions[k];
+                    for (byte r = 0; r <= 30; r++)
+                        if (A64Cfg.Writes(ins, r)) live &= ~(1UL << r);
+                    live |= GeneralReads(ins);
+                    // (A call that can raise an exception goes on to its landing pad, with what it left in the registers.)
+                    if (ins.IsCall && padOfCall(ins.Address) is { } pad) live |= liveIn.GetValueOrDefault(pad, All) & ~CallerSaved;
+                }
+                if (!liveIn.TryGetValue(b, out ulong before) || before != live)
+                {
+                    liveIn[b] = live;
+                    changed = true;
+                }
+            }
+        }
+        if (changed)
+            foreach (Block b in blocks) liveIn[b] = All; // did not settle: everything counts
+        return liveIn;
+    }
+
+    /// <summary>x0-x18 and x30: what a call may leave changed.</summary>
+    private const ulong CallerSaved = (1UL << 19) - 1 | 1UL << 30;
+
+    /// <summary>
+    /// The general registers (a mask of x0-x30) the shared code of two pads can read before writing them, where it is
+    /// entered from the last block of each pad's own code (or at that block itself, where the pad has none of its own).
+    /// </summary>
+    private static ulong SharedLiveIn(HashSet<Block> shared, Dictionary<Block, ulong> liveIn, Block mainEnd, Block otherEnd)
+    {
+        const ulong All = (1UL << 31) - 1;
+        ulong at = 0;
+        foreach (Block end in new[] { mainEnd, otherEnd })
+        {
+            if (shared.Contains(end)) at |= liveIn.GetValueOrDefault(end, All);
+            foreach (Block s in end.Succs)
+                if (shared.Contains(s))
+                    at |= liveIn.GetValueOrDefault(s, All);
+        }
+        return at;
+    }
+
+    /// <summary>The general registers an instruction can read (a mask of x0-x30); all of them for one not known here.</summary>
+    private static ulong GeneralReads(in A64Instruction i)
+    {
+        const ulong All = (1UL << 31) - 1;
+        ulong m = 0;
+        void R(byte r)
+        {
+            if (r <= 30) m |= 1UL << r;
+        }
+        switch (i.Op)
+        {
+            case A64Op.Adr or A64Op.Adrp or A64Op.MovZ or A64Op.MovN or A64Op.LdrLit or A64Op.B or A64Op.BCond or A64Op.Nop or A64Op.Barrier
+                or A64Op.Clrex or A64Op.Brk or A64Op.Udf or A64Op.Hlt or A64Op.Mrs:
+                return 0;
+            case A64Op.MovK: R(i.Rd); return m;
+            case A64Op.AddImm or A64Op.SubImm or A64Op.AndImm or A64Op.OrrImm or A64Op.EorImm or A64Op.Sbfm or A64Op.Ubfm
+                or A64Op.Rbit or A64Op.Rev16 or A64Op.Rev32 or A64Op.Rev or A64Op.Clz or A64Op.Cls or A64Op.CcmpImm or A64Op.CcmnImm or A64Op.Prfm:
+                R(i.Rn); return m;
+            case A64Op.Bfm: R(i.Rn); R(i.Rd); return m;
+            case A64Op.Extr or A64Op.AddReg or A64Op.SubReg or A64Op.AddExt or A64Op.SubExt or A64Op.And or A64Op.Bic or A64Op.Orr or A64Op.Orn
+                or A64Op.Eor or A64Op.Eon or A64Op.Adc or A64Op.Sbc or A64Op.Csel or A64Op.Csinc or A64Op.Csinv or A64Op.Csneg or A64Op.Udiv
+                or A64Op.Sdiv or A64Op.Lslv or A64Op.Lsrv or A64Op.Asrv or A64Op.Rorv or A64Op.Smulh or A64Op.Umulh or A64Op.CcmpReg or A64Op.CcmnReg:
+                R(i.Rn); R(i.Rm); return m;
+            case A64Op.Madd or A64Op.Msub or A64Op.Smaddl or A64Op.Smsubl or A64Op.Umaddl or A64Op.Umsubl:
+                R(i.Rn); R(i.Rm); R(i.Ra); return m;
+            case A64Op.Cbz or A64Op.Cbnz or A64Op.Tbz or A64Op.Tbnz: R(i.Rd); return m;
+            // A call reads the argument registers (and x8, an indirect result's address); a return what it returns.
+            case A64Op.Bl: return 0x1FF;
+            case A64Op.Blr: R(i.Rn); return m | 0x1FF;
+            case A64Op.Br: R(i.Rn); return m;
+            case A64Op.Ret: return All;
+            case A64Op.Ldr or A64Op.Ldp or A64Op.Ldxr or A64Op.Ldaxr or A64Op.Ldar:
+                R(i.Rn);
+                if (i.Mode == A64Mode.RegOffset) R(i.Rm);
+                return m;
+            case A64Op.Str or A64Op.Stlr:
+                R(i.Rn);
+                if (i.Mode == A64Mode.RegOffset) R(i.Rm);
+                if (!i.Vector) R(i.Rd);
+                return m;
+            case A64Op.Stp:
+                R(i.Rn);
+                if (!i.Vector)
+                {
+                    R(i.Rd);
+                    R(i.Ra);
+                }
+                return m;
+            case A64Op.FMovFromGp or A64Op.FMovFromGpHigh or A64Op.DupGp or A64Op.InsGp or A64Op.Scvtf or A64Op.Ucvtf:
+                R(i.Rn); return m;
+            case A64Op.Ld1Lane or A64Op.St1Lane or A64Op.Ld1R:
+                R(i.Rn); return m;
+            case A64Op.FMov or A64Op.FMovImm or A64Op.FMovToGp or A64Op.FMovToGpHigh or A64Op.FAbs or A64Op.FNeg or A64Op.FSqrt or A64Op.FCvt
+                or A64Op.FRint or A64Op.FAdd or A64Op.FSub or A64Op.FMul or A64Op.FDiv or A64Op.FMax or A64Op.FMin or A64Op.FMaxNm or A64Op.FMinNm
+                or A64Op.FNMul or A64Op.FMAdd or A64Op.FMSub or A64Op.FNMAdd or A64Op.FNMSub or A64Op.FCmp or A64Op.FCmpe or A64Op.FCcmp or A64Op.FCcmpe
+                or A64Op.FCsel or A64Op.FCvtToInt or A64Op.Movi or A64Op.VMov or A64Op.Dup or A64Op.DupScalar or A64Op.Ins or A64Op.Umov or A64Op.Smov
+                or A64Op.VAnd or A64Op.VOrr or A64Op.VEor or A64Op.VBic or A64Op.VFAdd or A64Op.VFSub or A64Op.VFMul or A64Op.VFDiv:
+                return 0;
+            default:
+                return All;
+        }
     }
 
     /// <summary>What a simple instruction reads and writes (registers 0-30, 32 the stack pointer, 64 the flags); false for any other.</summary>
@@ -825,6 +1171,14 @@ public sealed partial class A64Lifter
             lost.Imm = (long)IdiomKind.LostRegister;
             lost.Aux = variable;
             SetVar(variable, lost);
+        }
+        // Pads kept on their own: on to the one the exception came through, by the number stored before the call.
+        if (block.Succs.Count > 1)
+        {
+            Node which = _b.Load(_b.Add(Var(VarSp), C(VT.I64, PadStateOffset(landing.Region))), VT.I32);
+            Node sw = _b.Raw(Op.Switch, VT.None, which);
+            sw.Aux = new List<Block>(block.Succs);
+            return;
         }
         _b.Raw(Op.Jump, VT.None);
     }

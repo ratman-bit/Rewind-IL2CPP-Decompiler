@@ -82,6 +82,38 @@ public sealed partial class HirBuilder
         return Coerce(e, type);
     }
 
+    private static readonly bool NoUnsetUnreadArguments = Environment.GetEnvironmentVariable("REWIND_NO_UNSET_UNREAD_ARGUMENTS") != null;
+
+    /// <summary>
+    /// Whether a register argument of a direct call holds nothing the caller set (the register's value from before,
+    /// undefined), and the called function's own code never reads that register.
+    /// </summary>
+    private bool UnsetAndUnread(Node call, AbiParam p, int position)
+    {
+        if (NoUnsetUnreadArguments || call.Aux is not CallInfo { Indirect: false, Intrinsic: null, Target: var target } ||
+            p.Type is ByRefSig or PointerSig || _fn.Regs.IsStackPosition(position))
+            return false;
+        Node? node;
+        int variable;
+        if (p.Pass == PassKind.Float)
+        {
+            int register = _fn.Regs.FloatRegisterOf(position);
+            if (register < 0) return false;
+            node = Input(call, ArgSlotKind.FloatReg, register * 4);
+            variable = _fn.Regs.FloatLane(register, 0);
+        }
+        else if (p.Pass == PassKind.Integer)
+        {
+            int register = _fn.Regs.IntRegisterOf(position);
+            if (register < 0 || register >= _fn.Regs.IntArgs.Length) return false;
+            node = Input(call, ArgSlotKind.IntReg, register);
+            variable = _fn.Regs.IntArgs[register];
+        }
+        else return false;
+        if (node == null || !(node.Op == Op.Undef || (node.Op == Op.Param && Eval(node) is SJunk))) return false;
+        return _p.ParameterBits(target, variable) == 0;
+    }
+
     private HExpr Missing(TypeSig type, Node? call = null, int position = -1)
     {
         // A stack-passed argument of a function whose code never reads one (see ProgramAnalysis.ReadsStackArguments,
@@ -286,6 +318,10 @@ public sealed partial class HirBuilder
                                 if (differ && parked != null && parked.TryGetValue(offset, out TypeSig? held) && held != null &&
                                     pointees.Any(t => t.Key == held.Key))
                                     type = held;
+                                // (Or the bytes of a struct field copied there from a typed stack struct.)
+                                else if (differ && !NoCopiedFieldReceivers && CopiedStructsAt(offset) is { Count: > 0 } copied &&
+                                         copied.FirstOrDefault(c => pointees.Any(t => t.Key == c.Key)) is { } copiedType)
+                                    type = copiedType;
                             }
                         }
                     }
@@ -315,6 +351,8 @@ public sealed partial class HirBuilder
         }
         SpreadFrameTypes();
         DropCoveredFrameTypes();
+        if (FrameDebug)
+            Console.Error.WriteLine("[frame types] " + string.Join(", ", _frameTypes.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}:{kv.Value.ShortName}")));
     }
 
     private static readonly bool NoMergedAddresses = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_ADDRESSES") != null;
@@ -380,6 +418,42 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoParkedStructs = Environment.GetEnvironmentVariable("REWIND_NO_PARKED_STRUCTS") != null;
+    private static readonly bool NoCopiedFieldReceivers = Environment.GetEnvironmentVariable("REWIND_NO_COPIED_FIELD_RECEIVERS") != null;
+
+    /// <summary>
+    /// The structs whose bytes begin at a stack offset because they were copied there from a typed stack struct:
+    /// the code moved a struct's last eight bytes - a flag and the TickTimer after it - to other stack memory in one
+    /// go, and calls a method on the TickTimer there. Every struct that begins at that byte of the copy, outermost
+    /// first; empty when no such copy covers the offset or the copies made there say different things.
+    /// </summary>
+    private List<TypeSig> CopiedStructsAt(int offset)
+    {
+        List<TypeSig>? found = null;
+        foreach (Block b in _fn.Blocks)
+            foreach (Node store in b.Nodes)
+            {
+                if (store.Dead || store.Op != Op.Store || !IsFrameAddress(store.In[0], out int to)) continue;
+                Node value = store.In[1];
+                int bytes = value.Type.Bytes();
+                if (offset < to || offset >= to + bytes || value.IsConst) continue; // (clearing says nothing of what is there)
+                if (value.Op != Op.Load || !IsFrameAddress(value.In[0], out int from) || FrameObjectAt(from) is not int start) return [];
+                var here = new List<TypeSig>();
+                TypeSig type = _frameTypes[start];
+                int inner = from - start + (offset - to);
+                if (inner == 0 && IsStructType(type)) here.Add(type);
+                for (int depth = 0; depth < 8 && IsStructType(type) && !Open(type); depth++)
+                {
+                    if (_p.Layouts.FieldAt(type, inner) is not { } slot) break;
+                    if (slot.Offset == inner && IsStructType(slot.Type) && !Open(slot.Type) && Nameable(slot.Type)) here.Add(slot.Type);
+                    inner -= slot.Offset;
+                    type = slot.Type;
+                }
+                if (here.Count == 0) return [];
+                if (found != null && (found.Count != here.Count || found.Where((t, k) => t.Key != here[k].Key).Any())) return [];
+                found = here;
+            }
+        return found ?? [];
+    }
 
     /// <summary>
     /// A struct that came in a register has no address: before one of its methods can be called on it, the code
@@ -1882,8 +1956,11 @@ public sealed partial class HirBuilder
                 {
                     TypeSig type = p.Type!;
                     HExpr arg;
+                    // An argument the caller never set, of a parameter the called code never reads (the compiler,
+                    // seeing the whole program, dropped its setup): any value will do, and the default is written.
+                    if (UnsetAndUnread(call, p, position)) arg = DefaultOf(type);
                     // A value the code called through writes in itself (the same at every call).
-                    if (fixedArguments != null && fixedArguments.TryGetValue(p.Position, out long bits))
+                    else if (fixedArguments != null && fixedArguments.TryGetValue(p.Position, out long bits))
                         arg = ValueFromBits(new HConst(bits, _long), type, Math.Max(1, _p.Layouts.SizeOf(type).Size));
                     else if (p.Pass == PassKind.Float) arg = FloatAt(call, position, p.IsDouble);
                     else if (p.Pass is PassKind.IntegerPair or PassKind.FloatAggregate)

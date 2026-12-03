@@ -119,6 +119,17 @@ internal static class StructFolding
         return found;
     }
 
+    private static readonly bool NoReadsInRun = Environment.GetEnvironmentVariable("REWIND_NO_READS_IN_RUN") != null;
+
+    /// <summary>Whether a statement names the place (or the variable it lies in), anywhere in it.</summary>
+    private static bool ReadsPlace(HStmt s, HExpr place, HVar? inLocal)
+    {
+        if (inLocal != null && MentionsStatement(s, inLocal)) return true;
+        bool found = false;
+        FinallyFolding.Visit(s, x => found |= !found && x.GetType() == place.GetType() && HirCleanup.Same(x, place));
+        return found;
+    }
+
     /// <summary>REWIND_NO_STRUCT_PARTS_ACROSS: a struct filled field by field is put together only where nothing else is done in between.</summary>
     private static readonly bool NoPartsAcross = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_PARTS_ACROSS") != null;
     private static readonly bool NoFreshObjects = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_PAST_NEW") != null;
@@ -712,7 +723,10 @@ internal static class StructFolding
                     stores.Add(new Store { Index = j, Statement = a, Field = g.Field, Value = a.Value });
                     continue;
                 }
-                if (s[j] is HAssign { Target: HLocal t } load && usage.IsTemp(t.Variable) && HirBuilder.IsPure(load.Value)) continue;
+                // (Not one that reads the place being filled: what it reads there is what the stores before it left,
+                // and the run made one assignment would move them all to one side of it.)
+                if (s[j] is HAssign { Target: HLocal t } load && usage.IsTemp(t.Variable) && HirBuilder.IsPure(load.Value) &&
+                    (NoReadsInRun || !ReadsPlace(s[j], place, inLocal))) continue;
                 // Something else being filled at the same time (the compiler clears a struct in whatever
                 // order suits it): it can stay where it is as long as it has nothing to do with this place.
                 if (IsBystander(s[j], place, pipeline)) continue;

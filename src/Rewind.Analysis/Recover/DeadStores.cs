@@ -208,6 +208,65 @@ internal static class DeadStores
                 }
             }
         }
+        if (!NoFieldOverwrites && FieldOverwrites(method, candidates)) any = true;
         if (any) HirCleanup.Run(method);
+    }
+
+    private static readonly bool NoFieldOverwrites = Environment.GetEnvironmentVariable("REWIND_NO_FIELD_OVERWRITES") != null;
+
+    /// <summary>
+    /// A field of a struct variable stored and then stored again, the variable not looked at in between: the first
+    /// value is never seen. The compiler leaves such stores where it moved a struct through memory it was using for
+    /// something else a moment before (the second half of a struct put where the first half then goes). Only across
+    /// statements of the same block that do nothing but store into the variable's fields or into temporaries.
+    /// </summary>
+    private static bool FieldOverwrites(HMethod method, List<HVar> candidates)
+    {
+        bool any = false;
+        // (Not a variable whose address is kept: a read through that address names nothing here.)
+        var kept = new HashSet<HVar>();
+        foreach (HBlock b in method.Blocks)
+            foreach (HStmt st in b.Statements)
+                foreach (HVar c in candidates)
+                    if (!kept.Contains(c) && AddressKept(st, c)) kept.Add(c);
+        foreach (HBlock b in method.Blocks)
+        {
+            List<HStmt> s = b.Statements;
+            for (int k = 0; k < s.Count; k++)
+            {
+                if (s[k] is not HAssign { Target: HField target } first || StoreRoot(target) is not { } v || !candidates.Contains(v) || kept.Contains(v) ||
+                    !HirBuilder.IsPure(first.Value) || ConstructorFolding.Mentions(first.Value, v))
+                    continue;
+                bool dead = false;
+                for (int j = k + 1; j < s.Count; j++)
+                {
+                    if (s[j] is not HAssign { Target: var later } next || !HirBuilder.IsPure(next.Value) || ConstructorFolding.Mentions(next.Value, v)) break;
+                    if (ReferenceEquals(StoreRoot(later), v))
+                    {
+                        // The same field again, or what holds it: the first value is gone.
+                        if (Covers(later, target))
+                        {
+                            dead = true;
+                            break;
+                        }
+                        continue; // another field
+                    }
+                    if (later is not HLocal || ConstructorFolding.Mentions(later, v)) break;
+                }
+                if (!dead) continue;
+                s.RemoveAt(k--);
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    /// <summary>Whether storing into <paramref name="outer"/> writes all of <paramref name="inner"/>: the same place, or a struct it lies in.</summary>
+    private static bool Covers(HExpr outer, HExpr inner)
+    {
+        for (HExpr? e = inner; e != null; e = e is HField { Object: { } o } && IsStruct(o.Type) ? o : null)
+            if (HirCleanup.Same(e, outer))
+                return true;
+        return false;
     }
 }

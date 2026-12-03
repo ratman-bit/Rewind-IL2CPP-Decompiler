@@ -318,6 +318,28 @@ public sealed class ProgramAnalysis
         }
     });
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<(ulong Address, int Variable), ulong?> _parameterBits = new();
+
+    /// <summary>
+    /// The bits of a register the function at an address can look at as it is entered (0 when it never reads it):
+    /// what its own code does with the value, every use followed (Passes.DemandedBits). Null when it cannot be lifted.
+    /// </summary>
+    public ulong? ParameterBits(ulong address, int variable) => _parameterBits.GetOrAdd((address, variable), key =>
+    {
+        try
+        {
+            Function fn = NewLifter().Lift(key.Address);
+            if (fn.Blocks.Count == 0 || fn.Problems.Count != 0) return null;
+            Passes.DeadCode.Run(fn);
+            if (!fn.Params.TryGetValue(key.Variable, out Node? value)) return 0;
+            return Passes.DemandedBits.Compute(fn) is { } demand ? demand.GetValueOrDefault(value) : null;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    });
+
     private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, bool?> _readsStackArguments = new();
 
     /// <summary>

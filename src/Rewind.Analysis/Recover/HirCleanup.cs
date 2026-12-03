@@ -53,6 +53,28 @@ public static class HirCleanup
     /// Shapes that are artefacts of how type tests compile: the same question asked twice in a row (depth
     /// check, then base class check), and a null check wrapped around "as" (which is null-safe already).
     /// </summary>
+    private static readonly bool NoRestores = Environment.GetEnvironmentVariable("REWIND_NO_RESTORES") != null;
+
+    /// <summary>
+    /// A place given back the value it has: "x = x", or "t = x; x = t" with nothing in between - a struct field read
+    /// into a temporary and written back, as the compiler moves memory it reuses. The store changes nothing.
+    /// </summary>
+    private static void DropRestores(HMethod method)
+    {
+        foreach (HBlock block in method.Blocks)
+        {
+            List<HStmt> s = block.Statements;
+            for (int i = s.Count - 1; i >= 0; i--)
+            {
+                if (s[i] is not HAssign { Target: var place, Value: var value } || !HirBuilder.IsPure(place)) continue;
+                bool same = Same(place, value) ||
+                            (i > 0 && value is HLocal { Variable: var held } && s[i - 1] is HAssign { Target: HLocal { Variable: var read }, Value: var was } &&
+                             ReferenceEquals(held, read) && Same(was, place));
+                if (same) s.RemoveAt(i);
+            }
+        }
+    }
+
     private static bool Simplify(HMethod method)
     {
         bool any = false;
@@ -148,6 +170,7 @@ public static class HirCleanup
     {
         var assigned = new Dictionary<HVar, (HBlock Block, int Index, HConst Value)?>();
         var excluded = new HashSet<HVar>();
+        bool escapes = false;
         foreach (HTryRegion r in method.TryRegions.Values) excluded.Add(r.Exception);
         foreach (HBlock block in method.Blocks)
             for (int i = 0; i < block.Statements.Count; i++)
@@ -164,8 +187,14 @@ public static class HirCleanup
                     if (x is HAddressOf { Target: HLocal { Variable: var taken } }) excluded.Add(taken);
                     else if (x is HCall { This: HLocal { Variable: var receiver } }) excluded.Add(receiver);
                     else if (x is HField { Object: HLocal { Variable: var owner } }) excluded.Add(owner);
+                    // An address of the stack handed to a call as data (a gap): whatever lives there may be written
+                    // through it, a local the recovery made of a stack slot among them.
+                    else if (x is HCall call && call.Arguments.Any(a => a is HOpaque { Text: "frame" }) ||
+                             x is HOpaque { Text: var called } opaque && called.StartsWith("call", StringComparison.Ordinal) && opaque.Operands.Any(a => a is HOpaque { Text: "frame" }))
+                        escapes = true;
                 });
             }
+        if (escapes) return false;
         var candidates = assigned.Where(kv => kv.Value != null && !excluded.Contains(kv.Key)).ToDictionary(kv => kv.Key, kv => kv.Value!.Value);
         if (candidates.Count == 0) return false;
         Dictionary<HBlock, HashSet<HBlock>>? dominators = null;
@@ -257,6 +286,7 @@ public static class HirCleanup
         if (!NoConstantLocals && ConstantLocals(method)) RemoveUnreachable(method);
         for (int round = 0; round < 6 && Simplify(method); round++) { }
         RemoveUnreachable(method);
+        if (!NoRestores) DropRestores(method);
         bool changed = true;
         for (int round = 0; changed && round < 8; round++)
         {

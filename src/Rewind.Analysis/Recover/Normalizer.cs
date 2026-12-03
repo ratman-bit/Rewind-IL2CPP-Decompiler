@@ -1667,21 +1667,71 @@ public sealed partial class Normalizer(ProgramAnalysis program)
         SimplifyPhis(block);
     }
 
+    private static readonly bool NoDominatingPhiValues = Environment.GetEnvironmentVariable("REWIND_NO_DOMINATING_PHI_VALUES") != null;
+
+    /// <summary>
+    /// A pure computation made again at the start of <paramref name="join"/>, from values whose blocks are above it
+    /// (inputs that are not are made again too); null where an input cannot be (a load, a call, a merge).
+    /// </summary>
+    private Node? Recompute(Node value, Block join, Cfg cfg, int depth)
+    {
+        if (value.Op is Op.Const or Op.SlotValue or Op.Param) return value;
+        if (value.Block != null && cfg.Dominates(value.Block, join)) return value;
+        if (depth > 8 || value.Op is Op.Load or Op.Store or Op.Call or Op.TailCall or Op.Proj or Op.Phi or Op.Param or Op.Undef or Op.Idiom || value.IsTerminator)
+            return null;
+        // (Made once for all the merges of the block: the two halves of one double, say, come from one computation.)
+        if (_recomputedCopies.TryGetValue(value, out Node? made)) return made;
+        var inputs = new Node[value.In.Length];
+        for (int i = 0; i < inputs.Length; i++)
+            if ((inputs[i] = Recompute(Resolve(value.In[i]), join, cfg, depth + 1)!) == null) return null;
+        Node copy = _fn.NewNode(value.Op, value.Type, join, inputs);
+        copy.Imm = value.Imm;
+        copy.Aux = value.Aux;
+        copy.Addr = value.Addr;
+        // (At the start of the block, after what was made again before it - its own inputs among them.)
+        join.Nodes.Insert(Math.Min(_recomputed, join.Nodes.Count), copy);
+        _recomputed++;
+        _recomputedCopies[value] = copy;
+        return copy;
+    }
+
+    private int _recomputed;
+    private readonly Dictionary<Node, Node> _recomputedCopies = [];
+
     private void SimplifyPhis(Block block)
     {
         bool any = false;
+        Cfg? cfg = null;
+        _recomputed = 0;
+        _recomputedCopies.Clear();
         foreach (Node phi in block.Phis)
         {
             Node? same = null;
-            bool trivial = true;
+            bool trivial = true, identical = true;
             foreach (Node raw in phi.In)
             {
                 Node input = Resolve(raw);
-                if (ReferenceEquals(input, phi) || (same != null && SameValue(input, same))) continue;
+                if (ReferenceEquals(input, phi) || ReferenceEquals(input, same)) continue;
+                if (same != null && SameValue(input, same))
+                {
+                    identical = false;
+                    continue;
+                }
                 if (same != null) { trivial = false; break; }
                 same = input;
             }
             if (!trivial || same == null) continue;
+            // The same computation made on each way in (by different nodes): the merge is one of them only where it
+            // is there on every way, its block above the merge. Otherwise a way would come with nothing computed.
+            if (!identical && !NoDominatingPhiValues && same.Op is not (Op.Const or Op.SlotValue))
+            {
+                cfg ??= new Cfg(_fn);
+                Node? dominating = phi.In.Select(Resolve).FirstOrDefault(i => !ReferenceEquals(i, phi) && i.Block != null && cfg.Dominates(i.Block, block));
+                // (Or the computation made once more where the ways meet, from what is there on every way.)
+                dominating ??= Recompute(same, block, cfg, 0);
+                if (dominating == null) continue;
+                same = dominating;
+            }
             _replace[phi] = same;
             phi.Dead = true;
             any = true;

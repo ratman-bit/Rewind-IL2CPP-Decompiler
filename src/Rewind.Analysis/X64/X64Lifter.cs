@@ -100,6 +100,10 @@ public sealed class X64Lifter : IMachineLifter
     // Exception handling: the synthetic blocks and what they stand for.
     private readonly Dictionary<Block, int> _gates = [];
     private readonly Dictionary<Block, (int Region, CxxHandler Handler, List<int> Lost)> _landings = [];
+    /// <summary>Copies of registers kept for handlers (see ThrowTimeRegisters): what to copy before each call, and what the landings read.</summary>
+    private readonly Dictionary<ulong, List<(int Region, int Variable)>> _throwTimeStores = [];
+    private readonly HashSet<(int Region, int Variable)> _throwTimeLoads = [];
+    private readonly Dictionary<int, List<int>> _throwTimeEntries = [];
     private readonly HashSet<Block> _funcletReturns = [];
     // Inlined calls: the returns of the pasted code, and where each pasted block was called from.
     private readonly HashSet<Block> _inlineReturns = [];
@@ -141,6 +145,9 @@ public sealed class X64Lifter : IMachineLifter
     {
         _gates.Clear();
         _landings.Clear();
+        _throwTimeStores.Clear();
+        _throwTimeLoads.Clear();
+        _throwTimeEntries.Clear();
         _funcletReturns.Clear();
         _inlineReturns.Clear();
         _tailJumps.Clear();
@@ -325,6 +332,9 @@ public sealed class X64Lifter : IMachineLifter
                 _block = block;
                 _b.Current = block;
                 _b.CurrentAddr = block.Start;
+                if (_throwTimeEntries.TryGetValue(region, out List<int>? copied))
+                    foreach (int variable in copied)
+                        _b.Store(_b.Add(Var(VarRsp), _b.Const(VT.I64, ThrowTimeRegisters.SlotOffset(region, variable))), Var(variable));
                 Node raised = _b.Raw(Op.Idiom, VT.I1);
                 raised.Imm = (long)IdiomKind.TryEntry;
                 raised.Aux = region;
@@ -349,6 +359,11 @@ public sealed class X64Lifter : IMachineLifter
                 // but the compiler reuses those registers for unrelated values, which then share one variable.)
                 foreach (int variable in landing.Lost)
                 {
+                    if (_throwTimeLoads.Contains((landing.Region, variable)))
+                    {
+                        SetVar(variable, _b.Load(_b.Add(frame, _b.Const(VT.I64, ThrowTimeRegisters.SlotOffset(landing.Region, variable))), VarTypes[variable]));
+                        continue;
+                    }
                     Node lost = _b.Raw(Op.Idiom, VarTypes[variable]);
                     lost.Imm = (long)IdiomKind.LostRegister;
                     lost.Aux = variable;
@@ -612,6 +627,12 @@ public sealed class X64Lifter : IMachineLifter
             }
             return false;
         }
+        bool RegionInside(int u, int t)
+        {
+            for (int s = _fn.TryRegions[u].Outer, guard = 0; s >= 0 && guard < 64; guard++, s = _fn.TryRegions[s >> 1].Outer)
+                if (s == 2 * t) return true;
+            return false;
+        }
         int Depth(int t)
         {
             int depth = 0;
@@ -663,6 +684,50 @@ public sealed class X64Lifter : IMachineLifter
                         else if ((r.IsXMM() || r.IsYMM() || r.IsZMM()) && r.GetNumber() is >= 6 and < 16)
                             for (int lane = 0; lane < 4; lane++) lost.Add(VarXmm + r.GetNumber() * 4 + lane);
                     }
+            }
+
+            // Registers the handler was found to use as they were when the exception was raised: a copy kept up to
+            // date through the region - made at its start and after every change (see ThrowTimeRegisters). Only
+            // where that is the whole story: no try region inside this one (whose handler could change them before
+            // passing the exception on), and the stack pointer left as it is (the copy's slot is found from it).
+            // Code pasted in from a call gives the caller's registers back as they were (and the unwinder does, if
+            // it raises the exception): its changes are none.
+            if (ThrowTimeRegisters.AnyFor(_fn.Address) &&
+                !Enumerable.Range(0, count).Any(u => u != t && entries[u] != null && RegionInside(u, t)) &&
+                !body.Any(b => parentSet.Contains(b) && !_inlineSite.ContainsKey(b) && rawOf.TryGetValue(b, out RawBlock? raw) &&
+                               raw.Instructions.Any(ins => ins.FlowControl is not (FlowControl.Call or FlowControl.IndirectCall) &&
+                                                           info.GetInfo(ins).GetUsedRegisters().Any(u => u.Register == Register.RSP &&
+                                                               u.Access is OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite))))
+            {
+                var copied = lost.Where(v => ThrowTimeRegisters.IsWanted(_fn.Address, t, v)).ToList();
+                foreach (int v in copied) _throwTimeLoads.Add((t, v));
+                if (copied.Count != 0)
+                {
+                    _throwTimeEntries[t] = copied;
+                    foreach (Block b in body)
+                    {
+                        if (!parentSet.Contains(b) || _inlineSite.ContainsKey(b) || !rawOf.TryGetValue(b, out RawBlock? raw)) continue;
+                        foreach (Instruction ins in raw.Instructions)
+                        {
+                            if (ins.FlowControl is FlowControl.Call or FlowControl.IndirectCall) continue;
+                            var written = new HashSet<int>();
+                            foreach (UsedRegister used in info.GetInfo(ins).GetUsedRegisters())
+                            {
+                                if (used.Access is not (OpAccess.Write or OpAccess.ReadWrite or OpAccess.CondWrite or OpAccess.ReadCondWrite)) continue;
+                                Register r = used.Register;
+                                if (r.IsGPR() && !IsHighByte(r)) written.Add(GprVar(r));
+                                else if (r.IsXMM() || r.IsYMM() || r.IsZMM())
+                                    for (int lane = 0; lane < 4; lane++) written.Add(VarXmm + r.GetNumber() * 4 + lane);
+                            }
+                            foreach (int v in copied)
+                                if (written.Contains(v))
+                                {
+                                    if (!_throwTimeStores.TryGetValue(ins.IP, out List<(int, int)>? stores)) _throwTimeStores[ins.IP] = stores = [];
+                                    stores.Add((t, v));
+                                }
+                        }
+                    }
+                }
             }
 
             Block gate = NewBlock(entry.Start, entry.Start, outer);
@@ -1270,7 +1335,11 @@ public sealed class X64Lifter : IMachineLifter
         // A call pushes the return address on top of them; a jump to another function leaves the caller's
         // return address where it is, so there they sit one slot further up already.
         int first = tail && !NoTailStackFix ? 0x28 : 0x20;
-        if (shape == null && !NoStoredStackArguments) stackSlots = Math.Max(stackSlots, StoredStackSlots(sp, first));
+        if (shape == null && !NoStoredStackArguments)
+        {
+            info.StoredStackSlots = StoredStackSlots(sp, first);
+            stackSlots = Math.Max(stackSlots, info.StoredStackSlots);
+        }
         for (int i = 0; i < stackSlots; i++)
         {
             inputs.Add(_b.Load(_b.Add(sp, _b.Const(VT.I64, first + 8 * i)), VT.I64));
@@ -1426,6 +1495,9 @@ public sealed class X64Lifter : IMachineLifter
                 if (last && LiftTerminator(ins, raw, block)) return;
                 Instruction? next = i + 1 < count ? raw.Instructions[i + 1] : null;
                 LiftInstruction(ins, next);
+                if (_throwTimeStores.Count != 0 && !_inlineSite.ContainsKey(block) && _throwTimeStores.TryGetValue(ins.IP, out List<(int Region, int Variable)>? stores))
+                    foreach (var (region, variable) in stores)
+                        _b.Store(_b.Add(Var(VarRsp), _b.Const(VT.I64, ThrowTimeRegisters.SlotOffset(region, variable))), Var(variable));
             }
             catch (NotSupportedException e)
             {

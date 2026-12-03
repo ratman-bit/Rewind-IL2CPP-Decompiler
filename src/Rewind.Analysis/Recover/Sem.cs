@@ -95,6 +95,17 @@ internal sealed class SMethod(MethodDef method, MethodInst? inst) : Sem
 /// instantiations this way ("il2cpp_codegen_get_method_pointer(method)(arguments, method)"): calling it is
 /// calling the method.
 /// </summary>
+/// <summary>
+/// The invoker of a method (MethodInfo::invoker_method): a function that calls the method's code with the
+/// arguments handed to it as an array of their addresses, and puts what it returns where a pointer says.
+/// Fully shared code calls a method this way where T is among what the method takes or gives.
+/// </summary>
+internal sealed class SInvoker(MethodDef method, MethodInst? inst) : Sem
+{
+    public MethodDef Method = method;
+    public MethodInst? Inst = inst;
+}
+
 internal sealed class SMethodCode(MethodDef method, MethodInst? inst) : Sem
 {
     public MethodDef Method = method;
@@ -135,9 +146,11 @@ internal sealed class SClassField(TypeSig owner, int index) : Sem
 }
 
 /// <summary>"sizeof(T) + 15": the room for a T before it is rounded to 16 bytes and taken off the stack (see SAlloca).</summary>
-internal sealed class SRoundingSize(TypeSig type) : Sem
+internal sealed class SRoundingSize(TypeSig type, bool boxed = false) : Sem
 {
     public TypeSig Type = type;
+    /// <summary>Of a T boxed: "sizeof(T) + sizeof(Il2CppObject) + 15".</summary>
+    public bool Boxed = boxed;
 }
 
 /// <summary>The word of a class's own Il2CppType that holds its flags; the top bit says whether the type is a value type.</summary>
@@ -168,11 +181,28 @@ internal sealed class SSharedArg(HExpr argument, TypeSig type) : Sem
 /// An address in the stack memory fully shared code makes at run time for one T ("alloca(sizeof(T))"):
 /// Offset bytes from where the allocation (At, the subtraction from the stack pointer) put the stack pointer.
 /// </summary>
-internal sealed class SAlloca(TypeSig type, Rewind.Analysis.Ir.Node at, long offset) : Sem
+internal sealed class SAlloca(TypeSig type, Rewind.Analysis.Ir.Node at, long offset, bool boxed = false) : Sem
 {
     public TypeSig Type = type;
     public Rewind.Analysis.Ir.Node At = at;
     public long Offset = offset;
+    /// <summary>Room for a T boxed (an object header and the value): where a constrained call boxes the value it is made on, if it has to.</summary>
+    public bool Boxed = boxed;
+}
+
+/// <summary>"sizeof(T) + sizeof(Il2CppObject)": how much a T boxed takes (see SAlloca.Boxed).</summary>
+internal sealed class SBoxedSize(TypeSig type) : Sem
+{
+    public TypeSig Type = type;
+}
+
+/// <summary>
+/// A T handed on the way fully shared code hands one (see SSharedArg): the address of the T at Address where T is
+/// a value type, the reference read from there where it is not.
+/// </summary>
+internal sealed class SSharedPassed(Rewind.Analysis.Ir.Node address) : Sem
+{
+    public Rewind.Analysis.Ir.Node Address = address;
 }
 
 /// <summary>Il2CppType* constant (what ldtoken yields for a type).</summary>
@@ -287,9 +317,11 @@ internal class SJunk : Sem
 /// a catch handler saves such registers on entry, and a call captures whatever its stack slots held, without
 /// either meaning anything.
 /// </summary>
-internal sealed class SLostRegister : SJunk
+internal sealed class SLostRegister(int region, int variable) : SJunk
 {
-    public new static readonly SLostRegister Instance = new();
+    /// <summary>The try region whose handler sees it, and the lifter's variable (the register).</summary>
+    public int Region { get; } = region;
+    public int Variable { get; } = variable;
 }
 
 /// <summary>
@@ -300,4 +332,6 @@ internal sealed class SLostRegister : SJunk
 internal sealed class SConstrained(TypeSig on) : SJunk
 {
     public TypeSig On = on;
+    /// <summary>The method the call is of (fully shared code hands it to the runtime's constrained call), where known.</summary>
+    public SMethod? Method;
 }

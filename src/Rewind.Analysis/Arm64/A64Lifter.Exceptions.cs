@@ -26,9 +26,15 @@ public sealed partial class A64Lifter
     private static readonly bool NoWidenedTries = Environment.GetEnvironmentVariable("REWIND_NO_WIDENED_TRIES") != null;
     private static readonly bool NoNestedHandlerEntries = Environment.GetEnvironmentVariable("REWIND_NO_NESTED_HANDLER_ENTRIES") != null;
     private static readonly bool NoLateTryStarts = Environment.GetEnvironmentVariable("REWIND_NO_LATE_TRY_STARTS") != null;
+    private static readonly bool NoPadCopies = Environment.GetEnvironmentVariable("REWIND_NO_PAD_COPIES") != null;
+    private static readonly bool EhDebug = Environment.GetEnvironmentVariable("REWIND_EH_DEBUG") != null;
     /// <summary>Addresses where a try statement begins inside what would be one block: blocks are cut there (see Lift).</summary>
     private readonly HashSet<ulong> _lateStarts = [], _newStarts = [];
     private string? _ehFailure;
+    /// <summary>Copies of registers kept for handlers (see ThrowTimeRegisters): what to copy before each call, and what the landings read.</summary>
+    private readonly Dictionary<ulong, List<(int Region, int Variable)>> _throwTimeStores = [];
+    private readonly HashSet<(int Region, int Variable)> _throwTimeLoads = [];
+    private readonly Dictionary<int, List<int>> _throwTimeEntries = [];
     private readonly Dictionary<Block, int> _gates = [];
     private readonly Dictionary<Block, (int Region, long Selector, List<int> Lost)> _landings = [];
     private ulong _beginCatch, _endCatch, _allocateException;
@@ -250,26 +256,37 @@ public sealed partial class A64Lifter
             var mainOwn = new HashSet<Block>(main);
             foreach (int other in others) mainOwn.ExceptWith(reach[other]);
             var mainWrites = new Dictionary<int, uint>();
+            var mainWriter = new Dictionary<int, A64Instruction>();
             foreach (Block b in mainOwn)
                 foreach (A64Instruction ins in rawOf[b].Instructions)
                     foreach (int v in WrittenVariables(ins))
+                    {
                         mainWrites[v] = ins.Word;
+                        mainWriter[v] = ins;
+                    }
             foreach (int other in others)
+            {
+                // A copy of the main pad's own code sets up every register as the main pad does.
+                bool copy = !NoPadCopies && CopyOfPad(blockAt[pads[other]], blockAt[pads[primary[t]]], main, rawOf, EndsCatch);
                 foreach (Block b in reach[other])
                 {
                     if (main.Contains(b)) continue;
                     dropped.Add(b);
+                    if (copy) continue;
                     foreach (A64Instruction ins in rawOf[b].Instructions)
                         foreach (int v in ins.IsCall ? [] : WrittenVariables(ins))
                         {
                             if (mainWrites.TryGetValue(v, out uint word))
                             {
-                                if (word != ins.Word) return Fail("the landing pads of one try region set up registers differently");
+                                if (word != ins.Word)
+                                    return Fail("the landing pads of one try region set up registers differently" + (EhDebug
+                                        ? $" (0x{ins.Address:X} {ins} / 0x{mainWriter[v].Address:X} {mainWriter[v]})" : ""));
                                 continue;
                             }
                             padLost[t].Add(v);
                         }
                 }
+            }
         }
 
         // Code reached neither from the entry nor from a landing pad - the ways the settled tests leave - is gone.
@@ -484,6 +501,34 @@ public sealed partial class A64Lifter
                                 for (int lane = 0; lane < 2; lane++) lost.Add(LaneVar(v, lane));
                 }
 
+            // Registers the handler was found to use as they were when the exception was raised: a copy kept up to
+            // date through the region - made at its start and after every change (see ThrowTimeRegisters). Only
+            // where that is the whole story: no try region inside this one (whose handler could change them before
+            // passing the exception on), the stack pointer left as it is (the copy's slot is found from it), and no
+            // pad of its own setting the register.
+            if (ThrowTimeRegisters.AnyFor(_fn.Address) && !made.Any(m => m.Region != t && m.Body.IsSubsetOf(body)) &&
+                !body.Any(b => rawOf[b].Instructions.Any(WritesStackPointer)))
+            {
+                var copied = lost.Where(v => ThrowTimeRegisters.IsWanted(_fn.Address, t, v) && !padLost[t].Contains(v)).ToList();
+                foreach (int v in copied) _throwTimeLoads.Add((t, v));
+                if (copied.Count != 0)
+                {
+                    _throwTimeEntries[t] = copied;
+                    foreach (Block b in body)
+                        foreach (A64Instruction ins in rawOf[b].Instructions)
+                        {
+                            if (ins.IsCall) continue;
+                            var written = WrittenVariables(ins).ToHashSet();
+                            foreach (int v in copied)
+                                if (written.Contains(v))
+                                {
+                                    if (!_throwTimeStores.TryGetValue(ins.Address, out List<(int, int)>? stores)) _throwTimeStores[ins.Address] = stores = [];
+                                    stores.Add((t, v));
+                                }
+                        }
+                }
+            }
+
             var gate = new Block { Id = _fn.Blocks.Count, Start = entry.Start, End = entry.Start, Scope = _fn.TryRegions[t].Outer };
             _fn.Blocks.Add(gate);
             var landing = new Block { Id = _fn.Blocks.Count, Start = pads[primary[t]], End = pads[primary[t]], Scope = 2 * t + 1 };
@@ -508,6 +553,197 @@ public sealed partial class A64Lifter
         }
         foreach (var (b, t) in handlerOf) b.Scope = 2 * t + 1;
         return true;
+    }
+
+    /// <summary>
+    /// Whether a landing pad's own code, up to where it meets the main pad's, is a copy of the main pad's own code.
+    /// clang gives each group of calls in a try a pad of its own and may copy the first steps of the handler (the
+    /// test of the clause, the class test of the catch, the rethrow when it fails) into each pad, the copies
+    /// meeting further on: in the catch block, say. Block for block the same instructions (where they are aside;
+    /// a test turned round, its ways swapped, allowed), every way out paired with the main pad's, and the ways
+    /// meeting the main pad's code where the main pad's own ways meet it. A copy sets every register as the main
+    /// pad does, so entering the handler through the main pad loses nothing.
+    /// </summary>
+    private static bool CopyOfPad(Block other, Block main, HashSet<Block> mainReach, Dictionary<Block, A64Block> rawOf, Func<Block, bool> endsCatch)
+    {
+        Block PastJumps(Block b)
+        {
+            for (int hop = 0; hop < 4 && b.Succs.Count == 1 && rawOf.TryGetValue(b, out A64Block? raw) && raw.Instructions.Count == 1 &&
+                              raw.Instructions[0].Op == A64Op.B; hop++)
+                b = b.Succs[0];
+            return b;
+        }
+        var paired = new Dictionary<Block, Block>();
+        // (With each pair: whether x1 still holds the number of the clause the pad was entered for, on each side.)
+        var work = new Stack<(Block Other, Block Main, bool ClauseOther, bool ClauseMain)>();
+        work.Push((other, main, true, true));
+        while (work.Count > 0)
+        {
+            var (o, m, clauseOther, clauseMain) = work.Pop();
+            o = PastJumps(o);
+            m = PastJumps(m);
+            if (ReferenceEquals(o, m)) continue;
+            if (mainReach.Contains(o) || !mainReach.Contains(m)) return false;
+            if (paired.TryGetValue(o, out Block? before))
+            {
+                if (!ReferenceEquals(before, m)) return false;
+                continue;
+            }
+            if (paired.Count >= 64) return false;
+            paired[o] = m;
+            if (!rawOf.TryGetValue(o, out A64Block? ro) || !rawOf.TryGetValue(m, out A64Block? rm)) return false;
+            if (ro.Instructions.Count == 0 || rm.Instructions.Count == 0 || o.Succs.Count != m.Succs.Count || endsCatch(o) != endsCatch(m)) return false;
+            // (A block that jumps on and one that runs into the next are alike: the way on is paired below.)
+            int body = ro.Instructions.Count - (ro.Instructions[^1].IsBranch ? 1 : 0);
+            if (body != rm.Instructions.Count - (rm.Instructions[^1].IsBranch ? 1 : 0) ||
+                !SameCode(ro.Instructions, rm.Instructions, body, ref clauseOther, ref clauseMain))
+                return false;
+            bool plainOther = ro.End is BlockEnd.FallThrough or BlockEnd.Jump, plainMain = rm.End is BlockEnd.FallThrough or BlockEnd.Jump;
+            if (plainOther != plainMain || (!plainOther && ro.End != rm.End)) return false;
+            A64Instruction lastOther = ro.Instructions[^1], lastMain = rm.Instructions[^1];
+            bool swapped = false;
+            if (!plainOther && lastOther.IsBranch && !SameInstruction(lastOther, lastMain, branch: true))
+            {
+                if (o.Succs.Count != 2 || !TurnedRound(lastOther, lastMain)) return false;
+                swapped = true;
+            }
+            for (int i = 0; i < o.Succs.Count; i++)
+            {
+                Block to = m.Succs[swapped ? 1 - i : i];
+                // Where a catch ends, the handler goes on in the function's own code: the same code for both.
+                if (endsCatch(o))
+                {
+                    if (!ReferenceEquals(PastJumps(o.Succs[i]), PastJumps(to))) return false;
+                }
+                else work.Push((o.Succs[i], to, clauseOther, clauseMain));
+            }
+        }
+        return paired.Count != 0;
+    }
+
+    /// <summary>
+    /// Whether the first <paramref name="count"/> instructions of two blocks do the same: the same instructions,
+    /// where they stand aside, in an order that may differ only where it cannot matter - simple register work
+    /// (moves, adds, compares, loads) that does not touch what the other one reads or writes. A copy of the clause
+    /// number (x1, a small number, on entry to a pad) is the same copy made 32 or 64 bits wide. The clause flags
+    /// say whether x1 still holds it, and are brought up to the end of the blocks.
+    /// </summary>
+    private static bool SameCode(List<A64Instruction> a, List<A64Instruction> b, int count, ref bool clauseA, ref bool clauseB)
+    {
+        bool[] ClauseBefore(List<A64Instruction> code, ref bool clause)
+        {
+            var at = new bool[count];
+            for (int k = 0; k < count; k++)
+            {
+                at[k] = clause;
+                if (code[k].IsCall || A64Cfg.Writes(code[k], 1)) clause = false;
+            }
+            return at;
+        }
+        bool[] inA = ClauseBefore(a, ref clauseA), inB = ClauseBefore(b, ref clauseB);
+        bool ClauseCopy(in A64Instruction i) => i.Op == A64Op.Orr && i.Rn == A64Instruction.Zr && i.Rm == 1 && i.Amount == 0 && i.Shift == default;
+        var match = new int[count];
+        var taken = new bool[count];
+        for (int i = 0; i < count; i++)
+        {
+            match[i] = -1;
+            for (int j = 0; j < count && match[i] < 0; j++)
+                if (!taken[j] && (SameInstruction(a[i], b[j], branch: false) ||
+                                  (ClauseCopy(a[i]) && ClauseCopy(b[j]) && a[i].Rd == b[j].Rd && inA[i] && inB[j])))
+                {
+                    match[i] = j;
+                    taken[j] = true;
+                }
+            if (match[i] < 0) return false;
+        }
+        // Two instructions that come in the other order on the other side must not depend on each other.
+        for (int i = 0; i < count; i++)
+            for (int k = i + 1; k < count; k++)
+                if (match[i] > match[k] && !Commute(a[i], a[k])) return false;
+        return true;
+    }
+
+    /// <summary>Two simple instructions (register moves, adds, compares, plain loads) that may run in either order.</summary>
+    private static bool Commute(in A64Instruction p, in A64Instruction q)
+    {
+        if (!Effects(p, out var readsP, out var writesP) || !Effects(q, out var readsQ, out var writesQ)) return false;
+        return !writesP.Overlaps(readsQ) && !writesP.Overlaps(writesQ) && !writesQ.Overlaps(readsP);
+    }
+
+    /// <summary>What a simple instruction reads and writes (registers 0-30, 32 the stack pointer, 64 the flags); false for any other.</summary>
+    private static bool Effects(in A64Instruction i, out HashSet<int> reads, out HashSet<int> writes)
+    {
+        HashSet<int> read = [], written = [];
+        reads = read;
+        writes = written;
+        const int Flags = 64;
+        void Read(byte r)
+        {
+            if (r != A64Instruction.Zr) read.Add(r);
+        }
+        void Write(byte r)
+        {
+            if (r != A64Instruction.Zr) written.Add(r);
+        }
+        switch (i.Op)
+        {
+            case A64Op.Orr when !i.SetFlags:
+                Read(i.Rn);
+                Read(i.Rm);
+                Write(i.Rd);
+                return true;
+            case A64Op.AddImm or A64Op.SubImm:
+                Read(i.Rn);
+                Write(i.Rd);
+                if (i.SetFlags) writes.Add(Flags);
+                return true;
+            case A64Op.MovZ or A64Op.MovN or A64Op.Adr or A64Op.Adrp:
+                Write(i.Rd);
+                return true;
+            case A64Op.Ldr when !i.Vector && i.Mode is A64Mode.Offset or A64Mode.RegOffset:
+                Read(i.Rn);
+                if (i.Mode == A64Mode.RegOffset) Read(i.Rm);
+                Write(i.Rd);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Two instructions alike but for where they stand (and, for branches, where they go).</summary>
+    private static bool SameInstruction(A64Instruction a, A64Instruction b, bool branch)
+    {
+        a.Address = b.Address = 0;
+        a.Word = b.Word = 0;
+        if (branch) a.Target = b.Target = 0;
+        return a.Equals(b);
+    }
+
+    /// <summary>Two conditional branches that test the same thing the other way round.</summary>
+    private static bool TurnedRound(A64Instruction a, A64Instruction b)
+    {
+        switch (b.Op)
+        {
+            case A64Op.Tbz: b.Op = A64Op.Tbnz; break;
+            case A64Op.Tbnz: b.Op = A64Op.Tbz; break;
+            case A64Op.Cbz: b.Op = A64Op.Cbnz; break;
+            case A64Op.Cbnz: b.Op = A64Op.Cbz; break;
+            case A64Op.BCond when b.Cond < 14: b.Cond ^= 1; break;
+            default: return false;
+        }
+        return SameInstruction(a, b, branch: true);
+    }
+
+    /// <summary>Whether an instruction sets the stack pointer (a dynamic allocation, a write-back to sp).</summary>
+    private static bool WritesStackPointer(A64Instruction ins) =>
+        (ins.Rd == A64Instruction.Sp && !ins.IsBranch && !ins.IsCall) || (ins.Mode is A64Mode.PreIndex or A64Mode.PostIndex && ins.Rn == A64Instruction.Sp);
+
+    /// <summary>After an instruction that changes a register a handler reads: its copy (see ThrowTimeRegisters).</summary>
+    private void StoreThrowTimeCopies(ulong at)
+    {
+        if (_throwTimeStores.Count == 0 || !_throwTimeStores.TryGetValue(at, out List<(int Region, int Variable)>? stores)) return;
+        foreach (var (region, variable) in stores)
+            _b.Store(_b.Add(Var(VarSp), C(VT.I64, ThrowTimeRegisters.SlotOffset(region, variable))), Var(variable));
     }
 
     /// <summary>A branch whose way was settled before lifting: a plain jump to the one successor left.</summary>
@@ -538,6 +774,9 @@ public sealed partial class A64Lifter
     private void LiftGate(Block block, int region)
     {
         _b.CurrentAddr = block.Start;
+        if (_throwTimeEntries.TryGetValue(region, out List<int>? copied))
+            foreach (int variable in copied)
+                _b.Store(_b.Add(Var(VarSp), C(VT.I64, ThrowTimeRegisters.SlotOffset(region, variable))), Var(variable));
         Node raised = _b.Raw(Op.Idiom, VT.I1);
         raised.Imm = (long)IdiomKind.TryEntry;
         raised.Aux = region;
@@ -555,6 +794,11 @@ public sealed partial class A64Lifter
         SetVar(1, C(VT.I64, landing.Selector));
         foreach (int variable in landing.Lost)
         {
+            if (_throwTimeLoads.Contains((landing.Region, variable)))
+            {
+                SetVar(variable, _b.Load(_b.Add(Var(VarSp), C(VT.I64, ThrowTimeRegisters.SlotOffset(landing.Region, variable))), VarTypes[variable]));
+                continue;
+            }
             Node lost = _b.Raw(Op.Idiom, VarTypes[variable]);
             lost.Imm = (long)IdiomKind.LostRegister;
             lost.Aux = variable;

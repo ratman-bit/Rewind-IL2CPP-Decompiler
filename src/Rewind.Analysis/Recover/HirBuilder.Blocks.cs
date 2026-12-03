@@ -158,17 +158,73 @@ public sealed partial class HirBuilder
         TypeLayout layout = _p.Layouts.Of(type);
         if (!layout.Known) return false;
         int previousEnd = int.MinValue;
+        int mark = output.Count;
         foreach (FieldSlot slot in layout.Fields.OrderBy(s => s.Offset))
         {
             int start = Math.Max(offset, slot.Offset), end = Math.Min(offset + size, slot.Offset + slot.Size);
             if (start >= end) continue;
-            if (slot.Offset < previousEnd) return false; // a union
+            if (slot.Offset < previousEnd)
+            {
+                // A union: fields that lie over one another (a fixed buffer and the named fields of the same
+                // bytes, say). The range is still a run of fields where some of them tile it.
+                output.RemoveRange(mark, output.Count - mark);
+                return !NoTiledFields && TileFields(owner, type, layout, offset, size, output, depth);
+            }
             previousEnd = slot.Offset + slot.Size;
             var field = new HField { Object = owner, Field = slot.Field, DeclaringType = type, Type = slot.Type };
             if (start == slot.Offset && end == slot.Offset + slot.Size) output.Add(field);
             else if (!IsStructType(slot.Type) || !FieldsIn(field, slot.Type, start - slot.Offset, end - start, output, depth + 1)) return false;
         }
         return output.Count != 0;
+    }
+
+    private static readonly bool NoTiledFields = Environment.GetEnvironmentVariable("REWIND_NO_TILED_FIELDS") != null;
+
+    /// <summary>
+    /// The fields of a union that tile [offset, offset + size) without overlapping: from the start on, the largest
+    /// field that begins there and lies inside the range, else a struct field around the point whose own fields
+    /// tile the part of the range it holds. Padding (bytes no field holds) is passed over. False when the range
+    /// cannot be tiled so.
+    /// </summary>
+    private bool TileFields(HExpr owner, TypeSig type, TypeLayout layout, int offset, int size, List<HExpr> output, int depth)
+    {
+        int at = offset, end = offset + size, mark = output.Count;
+        while (at < end)
+        {
+            FieldSlot? whole = null;
+            foreach (FieldSlot slot in layout.Fields)
+                if (slot.Offset == at && slot.Size > 0 && slot.Offset + slot.Size <= end && (whole == null || slot.Size > whole.Value.Size))
+                    whole = slot;
+            if (whole is { } w)
+            {
+                output.Add(new HField { Object = owner, Field = w.Field, DeclaringType = type, Type = w.Type });
+                at += w.Size;
+                continue;
+            }
+            bool placed = false;
+            foreach (FieldSlot slot in layout.Fields.Where(s => s.Offset <= at && at < s.Offset + s.Size && IsStructType(s.Type)).OrderBy(s => s.Size))
+            {
+                int partEnd = Math.Min(end, slot.Offset + slot.Size), before = output.Count;
+                var field = new HField { Object = owner, Field = slot.Field, DeclaringType = type, Type = slot.Type };
+                if (FieldsIn(field, slot.Type, at - slot.Offset, partEnd - at, output, depth + 1))
+                {
+                    at = partEnd;
+                    placed = true;
+                    break;
+                }
+                output.RemoveRange(before, output.Count - before);
+            }
+            if (placed) continue;
+            // Bytes no field holds (padding): on to the next field that begins inside the range.
+            if (layout.Fields.Any(s => s.Offset <= at && at < s.Offset + s.Size))
+            {
+                output.RemoveRange(mark, output.Count - mark);
+                return false;
+            }
+            int next = layout.Fields.Where(s => s.Offset > at && s.Offset < end).Select(s => s.Offset).DefaultIfEmpty(end).Min();
+            at = next;
+        }
+        return output.Count > mark;
     }
 
     private HExpr DefaultOf(TypeSig type) =>

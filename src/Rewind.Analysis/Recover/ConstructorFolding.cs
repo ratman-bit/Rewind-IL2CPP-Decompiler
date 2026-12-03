@@ -52,6 +52,8 @@ internal static partial class ConstructorFolding
         }
         // Inside a constructor: the base class's constructor, pasted in.
         FoldOwnChain(method, program, pipeline);
+        // A constructor called after ways that each allocated the object meet (see ConstructorFolding.Merged).
+        MergedAllocations(method, pipeline);
     }
 
     private static bool TryFold(HBlock block, int at, HLocal target, TypeSig type, ProgramAnalysis program, MethodPipeline pipeline)

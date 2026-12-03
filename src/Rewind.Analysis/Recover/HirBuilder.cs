@@ -184,6 +184,8 @@ public sealed partial class HirBuilder
     public HashSet<int> FrameConflicts { get; } = [];
     /// <summary>Calls (by instruction address) that return a struct in x0 and x1 where only x0 was lifted as their result (see FinishRegisterStruct).</summary>
     public HashSet<ulong> PairResultsMissing { get; } = [];
+    /// <summary>Callee-saved registers a handler uses as they were when the exception was raised: (region, the lifter's variable).</summary>
+    public HashSet<(int Region, int Variable)> LostRegistersUsed { get; } = [];
 
     /// <summary>Stack slots of a bool that are given or handed on as another number (a subset of FrameConflicts).</summary>
     public HashSet<int> BoolSlotConflicts { get; } = [];
@@ -990,6 +992,7 @@ public sealed partial class HirBuilder
         var cfg = new Cfg(_fn);
         _cfg = cfg;
         PlanAddressSpills();
+        if (!NoSharedGenerics) PlanInvokerArguments();
         PlanSameAddressPhis();
         PlanCaughtSlots();
         FindPieceCopies();
@@ -1492,8 +1495,17 @@ public sealed partial class HirBuilder
                 return virtualPointer;
             case SIsValueType test when IsValueTypeTest(test) is { } asked:
                 return asked;
-            case SLostRegister:
+            // How many bytes a T takes where shared code keeps one: IL's "sizeof T" (a reference's size for a
+            // reference type, as stack_slot_size gives it).
+            case SSizeOf size:
+                return new HTypeExpr(HTypeOp.SizeOf, size.Type, null) { Type = _int };
+            case SBoxedSize boxed:
+                return new HBinary(HBinaryOp.Add, new HTypeExpr(HTypeOp.SizeOf, boxed.Type, null) { Type = _int }, new HConst(2 * _ptr, _int)) { Type = _int };
+            case SRoundingSize rounding:
+                return new HBinary(HBinaryOp.Add, new HTypeExpr(HTypeOp.SizeOf, rounding.Type, null) { Type = _int }, new HConst(rounding.Boxed ? 15 + 2 * _ptr : 15, _int)) { Type = _int };
+            case SLostRegister lostRegister:
                 Problem(LostRegisterUsed);
+                if (lostRegister.Region >= 0 && lostRegister.Variable >= 0) LostRegistersUsed.Add((lostRegister.Region, lostRegister.Variable));
                 return new HOpaque("undefined") { Type = TypeForBits(n.Type) };
             case SJunk:
                 return new HOpaque("undefined") { Type = TypeForBits(n.Type) };
@@ -1536,6 +1548,12 @@ public sealed partial class HirBuilder
             if (!NoLazyContexts && SameContextRead(phi) is { } context)
             {
                 _sem[phi] = context;
+                continue;
+            }
+            // A T made ready to be handed on: its address, or the reference at that address (see SSharedPassed).
+            if (!NoSharedGenerics && SharedPassedPhi(phi) is { } passed)
+            {
+                _sem[phi] = passed;
                 continue;
             }
             // How much room a T takes off the stack, guarded against overflow (see AllocaType): no value of the

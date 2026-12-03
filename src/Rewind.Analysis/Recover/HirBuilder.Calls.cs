@@ -355,7 +355,9 @@ public sealed partial class HirBuilder
                     {
                         // (One call takes a struct there, another a different struct: the memory holds one object,
                         // then another - a Vector3 for one call, a Quaternion for the next. Each its own lifetime.)
-                        _frameTypes.TryAdd(offset, type);
+                        // (A type over object, from the code every instantiation over classes shares, is the call's
+                        // own only as far as that goes: the call, translated, may name the one it is - see LocationOf.)
+                        if (_frameTypes.TryAdd(offset, type) && !NoSharedGuessRefinement && MentionsObjectArgument(type)) _sharedGuesses.Add(offset);
                     }
                     else
                     {
@@ -591,6 +593,15 @@ public sealed partial class HirBuilder
                     if (FramePlace(f.Offset, wanted) is PLocation field &&
                         (expected == null || wanted < 0 || _p.Layouts.SizeOf(field.Type).Size == wanted))
                         return field.Location;
+                }
+                // Typed before translation from shared code ("List<object>.Enumerator" for any list of classes), and the
+                // translated call names the instantiation: that one, in the next build.
+                if (expected != null && !Open(expected) && _sharedGuesses.Contains(f.Offset) && _frameTypes.TryGetValue(f.Offset, out TypeSig? guessed) &&
+                    guessed.Key != expected.Key && SameGenericDefinition(guessed, expected) && !RefinedFrameTypes.ContainsKey(f.Offset) && Nameable(expected))
+                {
+                    RefinedFrameTypes[f.Offset] = expected;
+                    FrameTypesRefined = true;
+                    _sharedGuesses.Remove(f.Offset);
                 }
                 if (expected != null && !_frameTypes.ContainsKey(f.Offset))
                 {
@@ -2495,6 +2506,19 @@ public sealed partial class HirBuilder
         }
         return node.In.Any(i => !i.IsConst);
     }
+
+    private static readonly bool NoSharedGuessRefinement = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_GUESS_REFINEMENT") != null;
+
+    /// <summary>Stack offsets typed before translation from a call's shared code (a type with object among its arguments).</summary>
+    private readonly HashSet<int> _sharedGuesses = [];
+
+    /// <summary>Whether object is among a generic instance's type arguments (at any depth).</summary>
+    private static bool MentionsObjectArgument(TypeSig type, int depth = 0) =>
+        depth < 6 && type is GenericInstSig g && g.Arguments.Any(a => a is PrimitiveSig { Element: Rewind.Runtime.Il2CppTypeEnum.Object } || MentionsObjectArgument(a, depth + 1));
+
+    /// <summary>Two instances of one generic type (List&lt;object&gt;.Enumerator and List&lt;Mob&gt;.Enumerator).</summary>
+    private static bool SameGenericDefinition(TypeSig a, TypeSig b) =>
+        a is GenericInstSig x && b is GenericInstSig y && ReferenceEquals(x.Definition, y.Definition) && x.Arguments.Length == y.Arguments.Length;
 
     private static readonly bool NoUnusedUnboxes = Environment.GetEnvironmentVariable("REWIND_NO_UNUSED_UNBOXES") != null;
     private static readonly bool NoPInvokeChoices = Environment.GetEnvironmentVariable("REWIND_NO_PINVOKE_CHOICES") != null;

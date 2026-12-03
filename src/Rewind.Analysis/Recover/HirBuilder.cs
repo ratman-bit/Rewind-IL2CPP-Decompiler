@@ -184,6 +184,8 @@ public sealed partial class HirBuilder
     public HashSet<int> FrameConflicts { get; } = [];
     /// <summary>Calls (by instruction address) that return a struct in x0 and x1 where only x0 was lifted as their result (see FinishRegisterStruct).</summary>
     public HashSet<ulong> PairResultsMissing { get; } = [];
+    /// <summary>Callee-saved registers a handler uses as they were when the exception was raised: (region, the lifter's variable).</summary>
+    public HashSet<(int Region, int Variable)> LostRegistersUsed { get; } = [];
 
     /// <summary>Stack slots of a bool that are given or handed on as another number (a subset of FrameConflicts).</summary>
     public HashSet<int> BoolSlotConflicts { get; } = [];
@@ -1501,8 +1503,9 @@ public sealed partial class HirBuilder
                 return new HBinary(HBinaryOp.Add, new HTypeExpr(HTypeOp.SizeOf, boxed.Type, null) { Type = _int }, new HConst(2 * _ptr, _int)) { Type = _int };
             case SRoundingSize rounding:
                 return new HBinary(HBinaryOp.Add, new HTypeExpr(HTypeOp.SizeOf, rounding.Type, null) { Type = _int }, new HConst(rounding.Boxed ? 15 + 2 * _ptr : 15, _int)) { Type = _int };
-            case SLostRegister:
+            case SLostRegister lostRegister:
                 Problem(LostRegisterUsed);
+                if (lostRegister.Region >= 0 && lostRegister.Variable >= 0) LostRegistersUsed.Add((lostRegister.Region, lostRegister.Variable));
                 return new HOpaque("undefined") { Type = TypeForBits(n.Type) };
             case SJunk:
                 return new HOpaque("undefined") { Type = TypeForBits(n.Type) };

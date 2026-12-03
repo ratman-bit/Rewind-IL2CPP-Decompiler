@@ -84,6 +84,9 @@ public sealed partial class A64Lifter : IMachineLifter
         _gates.Clear();
         _landings.Clear();
         _decided.Clear();
+        _throwTimeStores.Clear();
+        _throwTimeLoads.Clear();
+        _throwTimeEntries.Clear();
         _deferredConditions.Clear();
         _ehFailure = null;
         List<ulong> pads = table?.CallSites.Where(c => c.Catches && ProtectsProgramCalls(c)).Select(c => CanonicalPad(c.LandingPad)).Distinct().OrderBy(a => a).ToList() ?? [];
@@ -888,6 +891,7 @@ public sealed partial class A64Lifter : IMachineLifter
             {
                 if (last && LiftTerminator(ins, raw, block)) return;
                 LiftInstruction(ins);
+                StoreThrowTimeCopies(ins.Address);
             }
             catch (NotSupportedException e)
             {

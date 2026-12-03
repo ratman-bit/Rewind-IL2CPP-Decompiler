@@ -1012,7 +1012,28 @@ public sealed class MethodPipeline
         _program.Translations++;
         try
         {
-            return BuildCoreOf(lifted);
+            HMethod result = BuildCoreOf(lifted, out HashSet<(int Region, int Variable)> lostUsed);
+            // A catch handler (or the code after the catch) that still uses a callee-saved register as it was when
+            // the exception was raised: lifted again, the function keeps a copy of each such register up to date
+            // through the region, and the handler reads that (see ThrowTimeRegisters).
+            var before = ThrowTimeRegisters.Wanted;
+            if (!ThrowTimeRegisters.Disabled && lostUsed.Count != 0 && before?.Function != lifted.Function.Address)
+            {
+                if (ThrowTimeTrace)
+                    Console.Error.WriteLine($"throw-time copies 0x{lifted.Function.Address:X}: {string.Join(", ", lostUsed.Select(r => $"region {r.Region} variable {r.Variable}"))}");
+                ThrowTimeRegisters.Wanted = (lifted.Function.Address, lostUsed);
+                try
+                {
+                    LiftedMethod again = Lift(lifted.Method, lifted.ClassArguments, lifted.MethodArguments, lifted.Function.Address);
+                    (lifted.Function, lifted.Abi, lifted.Normalization, lifted.Frame) = (again.Function, again.Abi, again.Normalization, again.Frame);
+                    result = BuildCoreOf(lifted, out _);
+                }
+                finally
+                {
+                    ThrowTimeRegisters.Wanted = before;
+                }
+            }
+            return result;
         }
         finally
         {
@@ -1025,8 +1046,9 @@ public sealed class MethodPipeline
     private static readonly bool NoUntakenInputs = Environment.GetEnvironmentVariable("REWIND_NO_UNTAKEN_INPUTS") != null;
 
     private static readonly bool NoPairResults = Environment.GetEnvironmentVariable("REWIND_NO_PAIR_RESULTS") != null;
+    private static readonly bool ThrowTimeTrace = Environment.GetEnvironmentVariable("REWIND_THROW_TIME_TRACE") != null;
 
-    private HMethod BuildCoreOf(LiftedMethod lifted)
+    private HMethod BuildCoreOf(LiftedMethod lifted, out HashSet<(int Region, int Variable)> lostUsed)
     {
         (HirBuilder builder, HMethod result) = BuildRounds(lifted);
         // A call the lifter knew nothing about that gives a struct in x0 and x1: x1 was taken to hold nothing
@@ -1131,6 +1153,7 @@ public sealed class MethodPipeline
         if (LateMoves.Run(result)) StructConstruction.Run(result);
         for (int round = 0; round < 4 && ShiftedTests.Run(result); round++) { }
         SwitchRanges.Run(result);
+        lostUsed = new HashSet<(int Region, int Variable)>(builder.LostRegistersUsed);
         return result;
     }
 

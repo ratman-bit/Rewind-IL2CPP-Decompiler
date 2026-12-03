@@ -317,9 +317,11 @@ internal class SJunk : Sem
 /// a catch handler saves such registers on entry, and a call captures whatever its stack slots held, without
 /// either meaning anything.
 /// </summary>
-internal sealed class SLostRegister : SJunk
+internal sealed class SLostRegister(int region, int variable) : SJunk
 {
-    public new static readonly SLostRegister Instance = new();
+    /// <summary>The try region whose handler sees it, and the lifter's variable (the register).</summary>
+    public int Region { get; } = region;
+    public int Variable { get; } = variable;
 }
 
 /// <summary>

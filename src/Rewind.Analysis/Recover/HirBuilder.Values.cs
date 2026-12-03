@@ -72,7 +72,7 @@ public sealed partial class HirBuilder
             }
             case Op.Idiom when (IdiomKind)n.Imm == IdiomKind.LostRegister:
                 if (NoLazyLostRegisters) Problem(LostRegisterUsed);
-                return NoLazyLostRegisters ? SJunk.Instance : SLostRegister.Instance;
+                return NoLazyLostRegisters ? SJunk.Instance : new SLostRegister(n.Block is { Scope: >= 0 } at ? at.Scope >> 1 : -1, n.Aux is int variable ? variable : -1);
             case Op.Idiom when (IdiomKind)n.Imm == IdiomKind.CaughtWrapper:
                 // The catch object itself (not the exception read through it) means nothing to the program. It
                 // turns up where a call captured whatever the stack slots held; used for real, it shows as an

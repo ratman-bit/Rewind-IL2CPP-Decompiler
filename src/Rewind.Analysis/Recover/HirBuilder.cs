@@ -190,7 +190,11 @@ public sealed partial class HirBuilder
     /// <summary>Stack slots of a bool that are given or handed on as another number (a subset of FrameConflicts).</summary>
     public HashSet<int> BoolSlotConflicts { get; } = [];
 
-    /// <summary>Slots of a number that held another kind of value for a while: a bool's, or a struct in a number's (a subset of FrameConflicts).</summary>
+    /// <summary>
+    /// Slots of a number that held another kind of value for a while: a bool's, or a struct in a number's; and
+    /// slots of a struct given a struct of another type (a subset of FrameConflicts). For these, splitting the
+    /// slot ignores loads that only feed calls that do not take them.
+    /// </summary>
     public HashSet<int> ScalarSlotConflicts { get; } = [];
 
     /// <summary>
@@ -227,7 +231,13 @@ public sealed partial class HirBuilder
                 if (s is not HAssign { Target: var target, Value: var value } || !IsStruct(target.Type) || !IsStruct(value.Type) ||
                     target.Type!.Key == value.Type!.Key) continue;
                 Problem($"a {value.Type.ShortName} stored where a {target.Type.ShortName} is");
-                if (target is HLocal { Variable: var v } && offsetOf.TryGetValue(v, out int at)) FrameConflicts.Add(at);
+                if (target is HLocal { Variable: var v } && offsetOf.TryGetValue(v, out int at))
+                {
+                    FrameConflicts.Add(at);
+                    // (A slot reused for the result of another call: what an unresolved call of a handler seemed to
+                    // read there as its stack arguments, before it was known to take none, ties nothing together.)
+                    if (!NoStructSlotLeniency) ScalarSlotConflicts.Add(at);
+                }
             }
         // The same for a call handed one struct where it takes another (a Vector3 where a Quaternion is taken).
         if (!NoArgumentConflicts)
@@ -770,6 +780,7 @@ public sealed partial class HirBuilder
     private static readonly bool NoStaticRefs = Environment.GetEnvironmentVariable("REWIND_NO_STATIC_REFS") != null;
     private static readonly bool NoMergedStructBits = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_STRUCT_BITS") != null;
     private static readonly bool NoArgumentConflicts = Environment.GetEnvironmentVariable("REWIND_NO_ARGUMENT_CONFLICTS") != null;
+    private static readonly bool NoStructSlotLeniency = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_SLOT_LENIENCY") != null;
     private static readonly bool NoWideSwitches = Environment.GetEnvironmentVariable("REWIND_NO_WIDE_SWITCHES") != null;
 
     /// <summary>

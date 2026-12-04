@@ -2387,15 +2387,38 @@ public sealed partial class HirBuilder
         HBlock[] arms = methods.Select(_ => NewBlock()).ToArray();
         HBlock? join = tail ? null : NewBlock();
         var chosen = new HLocal(which) { Type = _int };
+        // (What the calls give, where it is used: one variable each way sets - see DispatchResult.)
+        Node? resultNode = tail ? null : DispatchResult(call, methods);
+        HVar? result = resultNode != null ? _h.NewLocal(methods[0].ReturnType, "r") : null;
         if (arms.Length == 2) Emit(new HBranch(new HCompare(HCompareOp.Eq, chosen, new HConst(0, _int)) { Type = _bool }, arms[0], arms[1]), call.Addr);
         else Emit(new HSwitch(chosen, arms[..^1], arms[^1]), call.Addr);
         for (int j = 0; j < arms.Length; j++)
         {
             _cur = arms[j];
             BuildCall(call, methods[j], [], [], isVirtual: true, tail, null, skipFirst: false);
+            if (result != null) Emit(new HAssign(new HLocal(result) { Type = result.Type }, Value(resultNode!)), call.Addr);
             if (join != null) Emit(new HJump(join), call.Addr);
         }
         if (join != null) _cur = join;
+        if (result != null) _sem[resultNode!] = new SVal(new HLocal(result) { Type = result.Type });
+    }
+
+    private static readonly bool NoDispatchResults = Environment.GetEnvironmentVariable("REWIND_NO_DISPATCH_RESULTS") != null;
+
+    /// <summary>
+    /// The one result of a merged call that is used, where the methods give one value of the same plain type (a
+    /// number, a truth value, a reference - no struct, nothing generic): each way of the dispatch sets a variable
+    /// to it. Null where nothing is used, or more than that.
+    /// </summary>
+    private Node? DispatchResult(Node call, MethodDef[] methods)
+    {
+        if (NoDispatchResults) return null;
+        var used = Projections(call).Where(kv => IsUsed(kv.Value)).ToList();
+        if (used.Count != 1 || used[0].Key is not (CallResult.IntReturn or CallResult.FloatLane0)) return null;
+        TypeSig type = methods[0].ReturnType;
+        if (type is PrimitiveSig { Element: Rewind.Runtime.Il2CppTypeEnum.Void } || type.ContainsGenericParameter ||
+            (type.Definition is { IsValueType: true, IsEnum: false } && type is not PrimitiveSig)) return null;
+        return used[0].Value;
     }
 
     /// <summary>
@@ -2443,8 +2466,8 @@ public sealed partial class HirBuilder
                     BuildCall(call, ways[0], [], [], isVirtual: true, tail, null, skipFirst: false);
                     return;
                 }
-                // (The calls return nothing that is used: one result made of several calls' is not built yet.)
-                if (!Projections(call).Values.Any(IsUsed))
+                // (The calls return nothing that is used, or one plain value each way sets a variable to.)
+                if (!Projections(call).Values.Any(IsUsed) || DispatchResult(call, ways) != null)
                 {
                     DispatchPhis[targetNode] = ways;
                     DispatchRefined = true;

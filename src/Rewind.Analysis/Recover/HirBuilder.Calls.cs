@@ -2428,7 +2428,10 @@ public sealed partial class HirBuilder
     /// </summary>
     private HExpr? VirtualPointer(SVTable entry)
     {
-        if (Value(entry.Object) is not HArg receiver) return null;
+        // (The object the method is looked up on: an argument or a variable, read again for "ldvirtftn" - what
+        // reading it changes nothing of.)
+        HExpr receiver = Value(entry.Object);
+        if (receiver is not (HArg or HLocal) || (receiver is HLocal && NoLocalVirtualPointers)) return null;
         MethodDef? method;
         TypeSig? declaring = null;
         if (entry.Interface is { } iface)
@@ -2662,6 +2665,7 @@ public sealed partial class HirBuilder
 
     private static readonly bool NoLateMetadataInputs = Environment.GetEnvironmentVariable("REWIND_NO_LATE_METADATA_INPUTS") != null;
     private static readonly bool NoMergedSelf = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_SELF") != null;
+    private static readonly bool NoLocalVirtualPointers = Environment.GetEnvironmentVariable("REWIND_NO_LOCAL_VIRTUAL_POINTERS") != null;
 
     private static readonly bool NoSharedGuessRefinement = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_GUESS_REFINEMENT") != null;
 

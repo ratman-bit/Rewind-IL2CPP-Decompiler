@@ -131,7 +131,7 @@ internal static class DelegateFolding
                     if (e is HLocal { Variable: var v } && candidates.Contains(v)) reads[v] = reads.GetValueOrDefault(v) + 1;
                     if (e is HNewObject { Arguments: [var target, HLocal { Variable: var held }] } made && candidates.Contains(held) &&
                         last.TryGetValue(held, out HMethodPointer? p) && made.Type != null && IsDelegate(made.Type) &&
-                        (p.VirtualOn == null || target is HArg { Index: var on } && on == p.VirtualOn.Index))
+                        (p.VirtualOn == null || HMethodPointer.SameReceiver(target, p.VirtualOn)))
                     {
                         asMethod[held] = asMethod.GetValueOrDefault(held) + 1;
                         paired[made] = p;

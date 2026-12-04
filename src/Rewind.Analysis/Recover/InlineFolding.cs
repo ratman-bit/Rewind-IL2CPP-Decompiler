@@ -1110,7 +1110,7 @@ internal sealed class InlineFolding(MethodPipeline pipeline, ProgramAnalysis pro
                     return site is HNewArray sna && Types(na.ElementType, sna.ElementType) && Expression(na.Length, sna.Length);
                 case HMethodPointer p:
                     return site is HMethodPointer sp && ReferenceEquals(p.Method, sp.Method) && SameTypes(p.MethodArguments, sp.MethodArguments) &&
-                           p.VirtualOn?.Index == sp.VirtualOn?.Index;
+                           HMethodPointer.SameReceiver(p.VirtualOn, sp.VirtualOn);
                 case HMemberToken m:
                     return site is HMemberToken sm && ReferenceEquals(m.Method, sm.Method) && ReferenceEquals(m.Field, sm.Field);
                 case HCachedDelegate cached:

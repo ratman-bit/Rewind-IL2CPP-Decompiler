@@ -187,7 +187,17 @@ public sealed class HMethodPointer : HExpr
     /// Set for "ldvirtftn": the code is what this object's class fills the virtual method's slot with (a
     /// delegate made from a virtual method). Only ever an argument of the method ("this" included).
     /// </summary>
-    public HArg? VirtualOn;
+    /// <summary>The object the method is looked up on ("ldvirtftn"): an argument, or a local - read again, it is the same.</summary>
+    public HExpr? VirtualOn;
+
+    /// <summary>Two receivers of virtual method pointers that are the same: the same argument, or the same variable.</summary>
+    public static bool SameReceiver(HExpr? a, HExpr? b) => (a, b) switch
+    {
+        (null, null) => true,
+        (HArg x, HArg y) => x.Index == y.Index,
+        (HLocal x, HLocal y) => ReferenceEquals(x.Variable, y.Variable),
+        _ => false,
+    };
 }
 
 /// <summary>The runtime handle of a method or field, as "ldtoken" produces it.</summary>

@@ -457,6 +457,15 @@ public sealed class MethodPipeline
         Dictionary<int, int>? stackArguments = StackArguments(abi, fn.Regs);
         List<FrameObject> frame = StackPromotion.Run(fn, (call, input) => EscapeExtent(call, input, fn, boxes), stackArguments);
         DeadCode.Run(fn);
+        // Reads through a merge of stack addresses, made on each way in instead: the slots are no longer reached
+        // through a value, and more can be promoted.
+        if (MergedAddresses.Run(fn, _program.Helpers, ByValueExtent))
+        {
+            DeadCode.Run(fn);
+            CheckShape(fn, "merged addresses");
+            frame = StackPromotion.Run(fn, (call, input) => EscapeExtent(call, input, fn, boxes), stackArguments);
+            DeadCode.Run(fn);
+        }
         // A promoted slot that held a stack address turns what was read through it into direct stack accesses:
         // with those in view, more can be promoted.
         for (int again = 0; again < 2 && ParkedAddresses.Canonicalize(fn); again++)
@@ -1713,6 +1722,36 @@ public sealed class MethodPipeline
     }
 
     private int EscapeExtent(Node call, int inputIndex) => EscapeExtent(call, inputIndex, out _);
+
+    /// <summary>
+    /// The size of the struct a call takes by value through input <paramref name="inputIndex"/> (the address of a
+    /// copy that is the callee's own), where every method the call may mean takes one there; else -1.
+    /// </summary>
+    private int ByValueExtent(Node call, int inputIndex)
+    {
+        if (call.Aux is not CallInfo info || info.Indirect || info.Intrinsic != null || inputIndex >= info.Slots.Count) return -1;
+        int position = _program.Abi.Regs.IntPositionOfSlot(info.Slots[inputIndex]);
+        if (position < 0) return -1;
+        CallTarget target = _program.Resolve(info.Target);
+        if (target.Helper != null) return -1;
+        int extent = -1;
+        bool other = false;
+        void Consider(MethodAbi abi)
+        {
+            bool found = false;
+            foreach (AbiParam p in abi.Params)
+            {
+                if (p.Position != position) continue;
+                found = true;
+                if (p.Role == ParamRole.Argument && p.Pass == PassKind.Indirect && p.Size > 0 && (extent < 0 || extent == p.Size)) extent = p.Size;
+                else other = true;
+            }
+            if (!found) other = true;
+        }
+        foreach (MethodDef m in target.Methods) Consider(_program.Abi.For(m, [], []));
+        foreach (MethodInst inst in target.Insts) Consider(_program.Abi.For(inst));
+        return other ? -1 : extent;
+    }
 
     /// <summary>
     /// The parameter a call input is, by the method the call was found to mean when the function was built:

@@ -397,14 +397,19 @@ internal static class LiftLab
         int shown = 0;
         // (A filter "0x..." is the address of a function: an instantiation's, say.)
         var targets = new List<(string Name, ulong Address)>();
-        if (filter.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        int most = 12;
+        // ("@file": the addresses of the functions, one "0x..." at the start of each line.)
+        IEnumerable<string> addresses = filter.StartsWith('@') ? File.ReadLines(filter[1..]).Select(l => l.Split('\t', ' ')[0].Trim()).Where(a => a.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            : filter.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? [filter] : [];
+        if (filter.StartsWith('@')) most = int.MaxValue;
+        foreach (string address in addresses)
         {
-            ulong at = Convert.ToUInt64(filter[2..], 16);
+            ulong at = Convert.ToUInt64(address[2..], 16);
             string name = model.MethodsByAddress.TryGetValue(at, out List<MethodDef>? ms) ? ms[0].FullName
-                : model.InstsByAddress.TryGetValue(at, out List<MethodInst>? insts) ? insts[0].ToString() : filter;
+                : model.InstsByAddress.TryGetValue(at, out List<MethodInst>? insts) ? insts[0].ToString() : address;
             targets.Add((name, at));
         }
-        else
+        if (targets.Count == 0 && !filter.StartsWith('@'))
             foreach (MethodDef m in model.Methods)
                 if (m.Address != 0 && m.FullName.Contains(filter, StringComparison.Ordinal))
                     targets.Add((m.FullName, m.Address));
@@ -416,7 +421,7 @@ internal static class LiftLab
             Rewind.Analysis.Passes.DeadCode.Run(fn);
             Console.WriteLine($"=== {methodName}  (guards {result.GuardsRemoved}, helpers {result.HelpersRemoved}, regions {result.RegionsRemoved}, casts {result.Casts.Count}, frame objects {frame.Count})");
             Console.WriteLine(fn.Dump(n => Annotate(n, model, symbols)));
-            if (++shown >= 12) break;
+            if (++shown >= most) break;
         }
         return 0;
     }

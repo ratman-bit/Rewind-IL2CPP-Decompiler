@@ -25,6 +25,7 @@ public static class StackSplitting
 
     private static readonly bool BelowOnly = Environment.GetEnvironmentVariable("REWIND_NO_CALLER_SLOTS") != null;
     private static readonly bool KeepTopHalves = Environment.GetEnvironmentVariable("REWIND_NO_TOP_HALVES") != null;
+    private static readonly bool NoExplainedAddresses = Environment.GetEnvironmentVariable("REWIND_NO_EXPLAINED_ADDRESSES") != null;
 
     private static bool Owned(int offset) => offset < 0 || (offset >= ReturnSlot && !BelowOnly);
 
@@ -143,6 +144,8 @@ public static class StackSplitting
         public int Start = start, End = end;
         public bool Uses = uses, Defines = defines;
         public int Id;
+        /// <summary>An address computed from a stack address that is known to reach only [Start, End) (see Run's explained): it cannot be moved.</summary>
+        public bool Fixed;
         /// <summary>
         /// For a way into a merged address (User: the merged value, Input: the way in): the call the merged
         /// address is handed to. The access happens there, and only when that way was taken - so what it writes
@@ -168,7 +171,7 @@ public static class StackSplitting
     /// </param>
     public static int Run(Function fn, IEnumerable<int> offsets, Func<Node, int, int>? escapeExtent = null, Func<Node, int, bool>? writesOnly = null,
         Func<Node, int, bool>? readsOnly = null, Func<Node, int, bool>? removable = null, Func<int, int>? reach = null, Func<Node, int, bool>? lowHalfOnly = null,
-        ISet<int>? lenient = null)
+        ISet<int>? lenient = null, Func<Node, (int Start, int End)?>? explained = null)
     {
         Trace?.Invoke($"function 0x{fn.Address:X}");
         // An address kept in a value (stored, merged) can be used from anywhere, but only to get at the object it
@@ -221,6 +224,9 @@ public static class StackSplitting
                     // The top half of an address, cut off where the address went into a stack slot kept as two
                     // 32-bit cells (an outgoing argument), that no call takes afterwards.
                     else if (!KeepTopHalves && TopHalfEndsNowhere(n, i, fn, escapeExtent, lowHalfOnly, ref uses)) { }
+                    // An address computed from it that is known to reach only some memory (an entry of IL2CPP's
+                    // stack of active exceptions, by an index that is the stack's count): an access to that memory.
+                    else if (!NoExplainedAddresses && explained?.Invoke(n) is { } reached) all.Add(new Access(n, i, reached.Start, reached.End, true, true) { Fixed = true });
                     else escaped.Add((at, Reach(at), n)); // kept in a value, stored, combined: not followed
                 }
             }
@@ -459,6 +465,11 @@ public static class StackSplitting
             List<IGrouping<int, Access>> moving = groups.Any(g => entered.Contains(g.Key))
                 ? groups.Where(g => !entered.Contains(g.Key)).ToList()
                 : groups.Skip(1).ToList();
+            if (moving.Any(g => g.Any(a => a.Fixed)))
+            {
+                Trace?.Invoke($"object [{start}, {end}) at {offset}: a lifetime reached through a computed address");
+                continue;
+            }
             int size = end - start;
             foreach (var group in moving)
             {

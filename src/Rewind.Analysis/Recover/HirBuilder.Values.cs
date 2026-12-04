@@ -2084,6 +2084,30 @@ public sealed partial class HirBuilder
     private readonly record struct ActivePush(Block Block, Node Site, HVar Exception, int Array, CountValue Entry);
     /// <summary>Where each stack's count is kept (the stack slot its indexes are read from).</summary>
     private readonly Dictionary<int, int> _counterOfArray = [];
+
+    /// <summary>
+    /// The values that make up the address of an entry of a stack of active exceptions read or written here, with
+    /// the memory they can reach: the entries and the count (for StackSplitting - indexed from the frame's bottom,
+    /// such an address would otherwise reach all of the frame).
+    /// </summary>
+    public Dictionary<Node, (int Start, int End)> ActiveStackAddresses { get; } = [];
+
+    private void NoteActiveStackAddress(Node address)
+    {
+        if (!IndexedFrameSlot(address, out int at, out _)) return;
+        int array = _activeExceptionArrays.Contains(at) ? at : _activeExceptionArrays.Contains(at + 8) ? at + 8 : int.MinValue;
+        if (array == int.MinValue || !_counterOfArray.TryGetValue(array, out int slot) || slot <= array || slot - array > 128) return;
+        var work = new Stack<Node>();
+        work.Push(address);
+        for (int guard = 0; work.Count > 0 && guard < 16; guard++)
+        {
+            Node n = work.Pop();
+            if (n.Op != Op.Add) continue;
+            ActiveStackAddresses[n] = (array, slot + 4);
+            work.Push(n.In[0]);
+            work.Push(n.In[1]);
+        }
+    }
     private int _lastActiveArray;
 
     /// <summary>
@@ -2106,11 +2130,173 @@ public sealed partial class HirBuilder
     /// <summary>The top of the stack of active exceptions, read inside a catch clause: the exception that clause caught.</summary>
     private Sem? ActiveExceptionRead(Node load)
     {
-        if (NoActiveExceptions || _activeExceptionArrays.Count == 0 || load.Type != VT.I64 || !ActiveExceptionSlot(load.In[0], push: false)) return null;
+        if (NoActiveExceptions || load.Type != VT.I64) return null;
+        if (_activeExceptionArrays.Count == 0 || !ActiveExceptionSlot(load.In[0], push: false)) return FixedEntryRead(load);
         int array = 0;
         CountValue entry = CountValue.Unknown;
         bool counted = !NoCountedTops && ActiveEntry(load.In[0], out array, out entry) && entry.Known;
-        return ActiveTop(array, entry, counted);
+        Sem? top = ActiveTop(array, entry, counted);
+        if (top != null) NoteActiveStackAddress(load.In[0]);
+        return top;
+    }
+
+    private static readonly bool NoFixedEntries = Environment.GetEnvironmentVariable("REWIND_NO_FIXED_ENTRIES") != null;
+
+    /// <summary>Caught exceptions written to a stack slot (frame + constant): where, which, at what offset.</summary>
+    private readonly List<(Block Block, Node Store, HVar Exception, int Slot)> _caughtInSlots = [];
+
+    /// <summary>
+    /// A read of stack memory indexed by a count that is a known number there: it reads one slot. Where that is the
+    /// stack of active exceptions of a method whose compiler knew the count - the catch clause pushes its exception
+    /// to a fixed entry ("stack[0] = e; count = 1"), and only the read of the top is left indexed - the slot holds
+    /// what the nearest write to it every way here passes put there: a caught exception, when nothing else can write
+    /// the slot in between.
+    /// </summary>
+    private Sem? FixedEntryRead(Node load)
+    {
+        if (NoFixedEntries || NoCountedTops || _caughtInSlots.Count == 0 || !IndexedFrameSlot(load.In[0], out int at, out Node? index)) return null;
+        int counter = CounterSlot(index);
+        if (counter == int.MinValue || CountFacts(counter, at) is not { } facts || CountOf(index, facts, null, 0) is not { Base: 0 } count) return null;
+        int slot = at + (int)(8 * count.Offset);
+        int before = _block.Nodes.IndexOf(load);
+        if (before < 0 || ReachingStore(slot, _block, before, skipDead: true) is not { } store) return null;
+        HVar? written = null;
+        foreach (var kept in _caughtInSlots)
+            if (ReferenceEquals(kept.Store, store) && kept.Slot == slot) written = kept.Exception;
+        if (written == null) return null;
+        // (The address reaches that slot only: see StackSplitting.)
+        var work = new Stack<Node>();
+        work.Push(load.In[0]);
+        for (int guard = 0; work.Count > 0 && guard < 16; guard++)
+        {
+            Node n = work.Pop();
+            if (n.Op != Op.Add) continue;
+            ActiveStackAddresses[n] = (slot, slot + 8);
+            work.Push(n.In[0]);
+            work.Push(n.In[1]);
+        }
+        return new SVal(new HLocal(written) { Type = written.Type });
+    }
+
+    /// <summary>
+    /// Whether a node may write the 8 bytes at stack offset <paramref name="slot"/>: a store over them, a store
+    /// through a computed stack address, or a call handed a stack address below them that is not known to stop short
+    /// of them.
+    /// </summary>
+    private bool MayWriteSlot(Node n, int slot)
+    {
+        if (n.Op == Op.Store)
+        {
+            if (FrameSlot(n.In[0], out int at)) return at < slot + 8 && slot < at + n.In[1].Type.Bytes();
+            return IndexedFrameSlot(n.In[0], out _, out _);
+        }
+        if (n.Op is Op.Call or Op.TailCall)
+            foreach (Node input in n.In)
+            {
+                if (IndexedFrameSlot(input, out _, out _)) return true;
+                if (!FrameSlot(input, out int handed) || handed > slot + 7) continue;
+                int reach = ReachThrough(handed);
+                if (reach <= 0 || handed + reach > slot) return true;
+            }
+        return false;
+    }
+
+    private readonly Dictionary<(int Slot, bool SkipDead), Dictionary<Block, (bool Fail, Node? Store)>> _slotStores = [];
+
+    /// <summary>
+    /// The store of 8 bytes to stack offset <paramref name="slot"/> whose value the slot holds before node
+    /// <paramref name="before"/> of <paramref name="block"/>, where it is the same store on every way there (null: not
+    /// so, or something else may have written it). A catch handler is entered with what the slot held where the
+    /// exception was raised: known only when its protected code writes nothing there. With
+    /// <paramref name="skipDead"/>, ways no run takes (DeadEdges) are left out.
+    /// </summary>
+    private Node? ReachingStore(int slot, Block block, int before, bool skipDead)
+    {
+        if (!_slotStores.TryGetValue((slot, skipDead), out var ins))
+        {
+            ins = SlotStoresIn(slot, skipDead);
+            _slotStores[(slot, skipDead)] = ins;
+        }
+        if (!ins.TryGetValue(block, out var state)) return null;
+        for (int i = 0; i < before && i < block.Nodes.Count; i++)
+        {
+            Node n = block.Nodes[i];
+            if (n.Op == Op.Store && FrameSlot(n.In[0], out int at) && at == slot && n.In[1].Type.Bytes() == 8) state = (false, n);
+            else if (MayWriteSlot(n, slot)) state = (true, null);
+        }
+        return state.Fail ? null : state.Store;
+    }
+
+    /// <summary>What each block is entered with (see ReachingStore): (false, null) - nothing known yet - only for blocks no way reaches.</summary>
+    private Dictionary<Block, (bool Fail, Node? Store)> SlotStoresIn(int slot, bool skipDead)
+    {
+        HashSet<(Block From, Block To)>? dead = skipDead ? DeadEdges() : null;
+        var handlerOf = new Dictionary<Block, int>();
+        foreach (Block b in _cfg.ReversePostOrder)
+            if (b.Terminator is { Op: Op.Branch } term && Function.IsTryEntry(term.In[0]) && b.Succs.Count == 2) handlerOf[b.Succs[0]] = (int)term.In[0].Aux!;
+        var writtenIn = new HashSet<int>(); // regions whose protected code may write the slot
+        foreach (Block b in _cfg.ReversePostOrder)
+            if (b.Nodes.Any(n => MayWriteSlot(n, slot)))
+                for (int s = b.Scope, guard = 0; s >= 0 && guard < 64; guard++, s = _fn.TryRegions[s >> 1].Outer)
+                    if ((s & 1) == 0) writtenIn.Add(s >> 1);
+        static (bool Fail, Node? Store) Meet((bool Fail, Node? Store) a, (bool Fail, Node? Store) b) =>
+            a.Fail || b.Fail ? (true, null) : a.Store == null ? b : b.Store == null || ReferenceEquals(a.Store, b.Store) ? a : (true, null);
+        var ins = new Dictionary<Block, (bool Fail, Node? Store)>();
+        var outs = new Dictionary<Block, (bool Fail, Node? Store)>();
+        bool changed = true;
+        for (int round = 0; changed && round < 50; round++)
+        {
+            changed = false;
+            foreach (Block b in _cfg.ReversePostOrder)
+            {
+                (bool Fail, Node? Store) state = (false, null);
+                if (ReferenceEquals(b, _fn.Entry)) state = (true, null);
+                else
+                {
+                    foreach (Block p in b.Preds)
+                        if ((dead == null || !dead.Contains((p, b))) && outs.TryGetValue(p, out var o)) state = Meet(state, o);
+                    if (handlerOf.TryGetValue(b, out int region) && writtenIn.Contains(region)) state = (true, null);
+                }
+                if (!ins.TryGetValue(b, out var oldIn) || oldIn != state) changed = true;
+                ins[b] = state;
+                foreach (Node n in b.Nodes)
+                {
+                    if (n.Op == Op.Store && FrameSlot(n.In[0], out int at) && at == slot && n.In[1].Type.Bytes() == 8) state = (false, n);
+                    else if (MayWriteSlot(n, slot)) state = (true, null);
+                }
+                if (!outs.TryGetValue(b, out var oldOut) || oldOut != state) changed = true;
+                outs[b] = state;
+            }
+        }
+        if (changed) return [];
+        return ins;
+    }
+
+    private static readonly bool NoDeadCaughtEdges = Environment.GetEnvironmentVariable("REWIND_NO_DEAD_CAUGHT_EDGES") != null;
+    private HashSet<(Block From, Block To)>? _deadEdges;
+
+    /// <summary>
+    /// Ways no run takes: out of a test of a stack slot that holds a caught exception on every way there, the way
+    /// for "it is null" - the code after a finally clause, run because of an exception: "if (kept != null) throw
+    /// kept;", whose other way joins the code that runs without one.
+    /// </summary>
+    private HashSet<(Block From, Block To)> DeadEdges()
+    {
+        if (_deadEdges != null) return _deadEdges;
+        var dead = new HashSet<(Block From, Block To)>();
+        _deadEdges = dead;
+        if (NoDeadCaughtEdges) return dead;
+        foreach (Block b in _cfg.ReversePostOrder)
+        {
+            if (b.Terminator is not { Op: Op.Branch } term || b.Succs.Count != 2 || term.In[0] is not { Op: Op.CmpEq or Op.CmpNe } test ||
+                !test.In[1].IsConstValue(0) || test.In[0] is not { Op: Op.Load, Type: VT.I64 } held || !FrameSlot(held.In[0], out int slot)) continue;
+            int at = b.Nodes.IndexOf(held);
+            if (at < 0 || ReachingStore(slot, b, at, skipDead: false) is not { } store) continue;
+            // A caught exception: what the slot the catch funclet keeps the exception object's wrapper in points to.
+            if (store.In[1] is not { Op: Op.Load, Type: VT.I64 } caught || !_caughtLoads.ContainsKey(caught.In[0])) continue;
+            dead.Add((b, test.Op == Op.CmpNe ? b.Succs[1] : b.Succs[0]));
+        }
+        return dead;
     }
 
     /// <summary>
@@ -2334,6 +2520,7 @@ public sealed partial class HirBuilder
             }
         }
         var facts = new Dictionary<Node, CountValue>();
+        HashSet<(Block From, Block To)> dead = DeadEdges();
         // (Reads of the slot not reached yet: nothing known - see CountOf.)
         var outs = new Dictionary<Block, CountValue?>();
         var protectedCounts = new Dictionary<int, CountValue?>();
@@ -2366,12 +2553,14 @@ public sealed partial class HirBuilder
                 else
                 {
                     count = null;
-                    foreach (Block p in b.Preds) count = JoinCounts(count, outs.GetValueOrDefault(p));
+                    foreach (Block p in b.Preds)
+                        if (!dead.Contains((p, b))) count = JoinCounts(count, outs.GetValueOrDefault(p));
                 }
                 for (int i = 0; i < b.Phis.Count; i++)
                 {
                     CountValue? v = null;
-                    foreach (Node input in b.Phis[i].In) v = JoinCounts(v, CountOf(input, facts, exact, 0));
+                    for (int k = 0; k < b.Phis[i].In.Length; k++)
+                        if (k >= b.Preds.Count || !dead.Contains((b.Preds[k], b))) v = JoinCounts(v, CountOf(b.Phis[i].In[k], facts, exact, 0));
                     Set(b.Phis[i], v);
                 }
                 Note(b, count);
@@ -3488,8 +3677,12 @@ public sealed partial class HirBuilder
             _activeExceptionArrays.Add(array);
             ActiveEntry(n.In[0], out _, out CountValue pushedAt);
             _activePushes.Add(new ActivePush(_block, n, pushed, array, pushedAt));
+            NoteActiveStackAddress(n.In[0]);
             return;
         }
+        if (!NoActiveExceptions && !NoFixedEntries && size == 8 && _h.TryRegions.Count != 0 && FrameSlot(n.In[0], out int caughtAt) &&
+            Peek(valueNode) is SVal { Expr: HLocal { Variable: var caughtHere } } && _h.TryRegions.Values.Any(r => ReferenceEquals(r.Exception, caughtHere)))
+            _caughtInSlots.Add((_block, n, caughtHere, caughtAt));
         // A class written to stack memory is the header of a value boxed in place. Where that memory is a typed
         // struct, the struct is another lifetime of the same bytes.
         if (valueNode.Op == Op.SlotValue && IsFrameAddress(n.In[0], out int headerAt) && FrameObjectAt(headerAt) is int reused &&

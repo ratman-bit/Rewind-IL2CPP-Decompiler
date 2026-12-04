@@ -23,6 +23,7 @@ internal sealed class SArrayBounds(HExpr array, ArraySig type) : Sem
 public sealed partial class HirBuilder
 {
     private static readonly bool NoMdArrays = Environment.GetEnvironmentVariable("REWIND_NO_MD_ARRAYS") != null;
+    private static readonly bool NoMdAddressSteps = Environment.GetEnvironmentVariable("REWIND_NO_MD_ADDRESS_STEPS") != null;
 
     private sealed record PArrayBounds(HExpr Array, ArraySig Type) : Place;
 
@@ -49,6 +50,11 @@ public sealed partial class HirBuilder
         // "- 1" taken into it. An address only computed may be a step of the arithmetic, not yet an element's.)
         if ((size > 0 ? !plain : a.Offset >= dataOffset) && _placeAddress != null && MdElementPlace(_placeAddress, a.Base!, array, type, size) is { } element)
             return element;
+        // A step of the arithmetic only ("array + index * size", the header still to be added), every use of which
+        // adds a constant to it: the accesses made through those name the element; the step itself is nothing.
+        if (size < 0 && !NoMdAddressSteps && _placeAddress != null && a.Offset < dataOffset && _uses.TryGetValue(_placeAddress, out List<Node>? steps) && steps.Count != 0 &&
+            steps.All(u => u.Op == Op.Add && u.In.Length == 2 && (u.In[0].IsConst || u.In[1].IsConst)))
+            return new PInternal("element address step");
         return new PUnknown($"element of {type.DisplayName} not recovered");
     }
 

@@ -1878,6 +1878,7 @@ public sealed partial class HirBuilder
 
     private static readonly bool NoProvenMultiples = Environment.GetEnvironmentVariable("REWIND_NO_PROVEN_MULTIPLES") != null;
     private static readonly bool NoFixedBuffers = Environment.GetEnvironmentVariable("REWIND_NO_FIXED_BUFFERS") != null;
+    private static readonly bool NoObjectFixedBuffers = Environment.GetEnvironmentVariable("REWIND_NO_OBJECT_FIXED_BUFFERS") != null;
 
     /// <summary>The element of a fixed-size buffer ("fixed ulong bits[64]": a struct of the compiler's with one field, FixedElementField).</summary>
     private bool IsFixedBuffer(TypeSig type, out FieldSlot element)
@@ -2559,6 +2560,11 @@ public sealed partial class HirBuilder
         {
             if (a.Index != null && a.Scale > 0 && !NoChosenFields && ChosenField(e, type, a, size) is { } chosen) return chosen;
             if (a.Index != null && !NoStringChars && StringChar(e, type, a, size) is { } character) return character;
+            // (An element of a fixed-size buffer in a struct field of the object: "this._voxels.bits[i]".)
+            if (a.Index != null && !NoObjectFixedBuffers && a.Offset > 0 && _p.Layouts.FieldAt(type, (int)a.Offset) is { } holder && IsStructType(holder.Type) &&
+                FixedBufferPlace(new HField { Object = e, Field = holder.Field, DeclaringType = type, Type = holder.Type }, holder.Type,
+                    a with { Offset = a.Offset - holder.Offset }, size) is { } inBuffer)
+                return inBuffer;
             if (a.Index != null) return new PUnknown($"indexed access into {type.DisplayName}");
             if (a.Offset == 0) return new PObjKlass(a.Base!);
             Place direct = FieldPlace(e, type, (int)a.Offset, size);

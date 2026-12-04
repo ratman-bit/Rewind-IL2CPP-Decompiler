@@ -2073,6 +2073,50 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoLastingBytes = Environment.GetEnvironmentVariable("REWIND_NO_LASTING_BYTES") != null;
+    private static readonly bool NoTestedFields = Environment.GetEnvironmentVariable("REWIND_NO_TESTED_FIELDS") != null;
+
+    /// <summary>
+    /// The field at an offset the object's known class lacks, in the one class derived from it that the code
+    /// tells the object may be: a class the object is tested against anywhere in the method, or - for an
+    /// exception - one a catch clause of the method catches. Reached through a cast to that class (which, the
+    /// field being read, cannot fail). Null where no such class, or more than one, has a field there.
+    /// </summary>
+    private Place? FieldOfDerived(AddressParts a, int size, TypeDef known, HExpr obj)
+    {
+        var candidates = new List<TypeSig>();
+        void Consider(TypeSig? t)
+        {
+            if (t?.Definition is { IsValueType: false } d && !ReferenceEquals(d, known) && Derives(d, known) && !Open(t) &&
+                !candidates.Any(c => c.Key == t.Key))
+                candidates.Add(t);
+        }
+        foreach (List<(Node Object, TypeSig Type)> facts in _typeFacts.Values)
+            foreach (var (o, t) in facts)
+                if (ReferenceEquals(o, a.Base) || SameCaught(o, a.Base!))
+                    Consider(t);
+        // (An exception: also the classes the method's catch clauses catch - what the code tests a caught exception
+        // against - where the object is kept apart from the clause's own variable, in a slot two clauses share.)
+        if (_m.FindType("System.Exception") is { } exception && Derives(known, exception))
+        {
+            foreach (var region in _h.TryRegions.Values)
+                Consider(region.Exception?.Type);
+            foreach (List<(Node Object, TypeSig Type)> facts in _typeFacts.Values)
+                foreach (var (o, t) in facts)
+                    if (_sem.TryGetValue(o, out Sem? s) && s is SVal { Expr: HLocal { Variable: var v } } && _h.TryRegions.Values.Any(r => ReferenceEquals(r.Exception, v)))
+                        Consider(t);
+        }
+        // (A class derived from another of them has the other's fields where it has them: the other is meant.)
+        candidates.RemoveAll(c => candidates.Any(o => !ReferenceEquals(o, c) && Derives(c.Definition!, o.Definition!)));
+        Place? found = null;
+        foreach (TypeSig t in candidates)
+        {
+            Place p = FieldPlace(new HTypeExpr(HTypeOp.CastClass, t, obj) { Type = t }, t, (int)a.Offset, size);
+            if (p is PUnknown) continue;
+            if (found != null) return null;
+            found = p;
+        }
+        return found;
+    }
 
     private Place ResolvePlace(Node address, int size)
     {
@@ -2095,6 +2139,13 @@ public sealed partial class HirBuilder
         if (place is PUnknown { Why: var why } && why.StartsWith("no field at offset", StringComparison.Ordinal) && a.Base is { Op: Op.Phi } mergedBase &&
             a.BaseSem is SVal { Type: { } joined } && IsReference(joined))
             MergedObjects.Add(mergedBase);
+        // A field of a class derived from the one the object is known as: in the program, a variable of that class
+        // - the case of a type switch, the exception of a catch clause for it - that the compiler made one with the
+        // object (a field is read only through a variable of a class that has it).
+        if (!NoTestedFields && place is PUnknown { Why: var missing } && missing.StartsWith("no field at offset", StringComparison.Ordinal) &&
+            a.Base != null && a.Index == null && a.BaseSem is SVal { Type: { Definition: { } known } declared, Expr: var objectExpr } && IsReference(declared) &&
+            FieldOfDerived(a, size, known, objectExpr) is { } derived)
+            return derived;
         // "(left ? this.a : this.b)": the compiler reads or writes one field at an offset it selects. Each way is
         // a place of its own; the access goes to whichever the condition picks.
         if (place is PUnknown && a.Base != null && a.Index != null && a.Scale > 0 && TwoWay(a.Index) is { } choice &&

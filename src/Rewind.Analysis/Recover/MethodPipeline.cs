@@ -466,6 +466,8 @@ public sealed class MethodPipeline
             int register = fn.Regs.SharedPositions ? thisParam.Position : fn.Regs.IntRegisterOf(thisParam.Position);
             if (register >= 0 && register < fn.Regs.IntArgs.Length && fn.Params.TryGetValue(fn.Regs.IntArgs[register], out Node? arrived)) self = arrived;
         }
+        // (A delegate invoked where ways meet, its fields read on each way: read from the merged delegate.)
+        if (DelegateFieldOffsets() is var (invokeAt, methodAt, codeAt) && MergedDelegates.Run(fn, invokeAt, methodAt, [codeAt])) DeadCode.Run(fn);
         if (MergedAddresses.Run(fn, _program.Helpers, ByValueExtent, self))
         {
             DeadCode.Run(fn);
@@ -1731,6 +1733,21 @@ public sealed class MethodPipeline
     }
 
     private int EscapeExtent(Node call, int inputIndex) => EscapeExtent(call, inputIndex, out _);
+
+    private (long Invoke, long Method, long Code)? _delegateFields;
+    private bool _delegateFieldsLooked;
+
+    /// <summary>Where a delegate keeps invoke_impl, method and method_code (null where the model has no System.Delegate).</summary>
+    private (long Invoke, long Method, long Code)? DelegateFieldOffsets()
+    {
+        if (_delegateFieldsLooked) return _delegateFields;
+        _delegateFieldsLooked = true;
+        TypeDef? type = _program.Model.FindType("System.Delegate");
+        long Of(string name) => type?.Fields.FirstOrDefault(f => !f.IsStatic && f.Name == name)?.Offset ?? -1;
+        long invoke = Of("invoke_impl"), method = Of("method"), code = Of("method_code");
+        if (invoke > 0 && method > 0 && code > 0) _delegateFields = (invoke, method, code);
+        return _delegateFields;
+    }
 
     /// <summary>
     /// The size of the struct a call takes by value through input <paramref name="inputIndex"/> (the address of a

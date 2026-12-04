@@ -24,6 +24,7 @@ public sealed partial class HirBuilder
 {
     private static readonly bool NoMdArrays = Environment.GetEnvironmentVariable("REWIND_NO_MD_ARRAYS") != null;
     private static readonly bool NoMdAddressSteps = Environment.GetEnvironmentVariable("REWIND_NO_MD_ADDRESS_STEPS") != null;
+    private static readonly bool NoLikeTerms = Environment.GetEnvironmentVariable("REWIND_NO_LIKE_TERMS") != null;
 
     private sealed record PArrayBounds(HExpr Array, ArraySig Type) : Place;
 
@@ -48,7 +49,9 @@ public sealed partial class HirBuilder
         }
         // (What is read or written is an element: the constant of the address may be below the elements, an index's
         // "- 1" taken into it. An address only computed may be a step of the arithmetic, not yet an element's.)
-        if ((size > 0 ? !plain : a.Offset >= dataOffset) && _placeAddress != null && MdElementPlace(_placeAddress, a.Base!, array, type, size) is { } element)
+        // (A constant address past the header is an element too: the first ones, "arr[0, 0]".)
+        if ((size > 0 ? !plain || (!NoLikeTerms && a.Offset >= dataOffset) : a.Offset >= dataOffset) && _placeAddress != null &&
+            MdElementPlace(_placeAddress, a.Base!, array, type, size) is { } element)
             return element;
         // A step of the arithmetic only ("array + index * size", the header still to be added), every use of which
         // adds a constant to it: the accesses made through those name the element; the step itself is nothing.
@@ -85,6 +88,11 @@ public sealed partial class HirBuilder
         var (elementSize, _, known) = _p.Layouts.SizeOf(type.ElementType);
         if (!known || elementSize <= 0) return null;
         if (Polynomial(address, 0) is not { } terms) return null;
+        // (Like terms together: "(len + 2) + (len + 2)" is twice the length, not the length twice - each alone is
+        // no whole number of elements.)
+        if (!NoLikeTerms)
+            terms = terms.GroupBy(t => string.Join(",", t.Atoms.Select(a => a.Id).OrderBy(id => id)))
+                .Select(g => (g.Sum(t => t.Factor), g.First().Atoms)).Where(t => t.Item1 != 0 || t.Atoms.Count == 0).ToList();
         long constant = 0;
         bool sawArray = false;
         var scaled = new List<(long Factor, List<Node> Atoms)>();

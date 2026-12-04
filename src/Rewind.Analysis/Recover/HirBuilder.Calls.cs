@@ -2074,7 +2074,8 @@ public sealed partial class HirBuilder
                         // A struct wrapping the object (see IsReferenceWrapper): the receiver is the object.
                         if (thisExpr.Type is { } wrapper && IsReferenceWrapper(wrapper)) thisExpr = Coerce(thisExpr, p.Type);
                         if (!NoUnkeptObjects && IsReference(p.Type) &&
-                            ((thisExpr.Type is { } given && ((callResult && given is PrimitiveSig { IsValueType: true }) || CannotTake(given, p.Type))) || MergedNumbers(node)))
+                            ((thisExpr.Type is { } given && ((callResult && given is PrimitiveSig { IsValueType: true }) || CannotTake(given, p.Type))) || MergedNumbers(node) ||
+                             (!NoMergedSelf && MergedNumbers(node, withSelf: true, call, method) && ObjectUnread(call, position))))
                         {
                             // (The call that gave the number is made all the same, where it was: written out in
                             // place of the object, it would otherwise not be made at all.)
@@ -2624,13 +2625,24 @@ public sealed partial class HirBuilder
     /// A merge whose every way brings a number or a truth value (what calls gave before, left in the register): no
     /// object, whatever type the merge was given for being used as one. Only ways already translated are looked at.
     /// </summary>
-    private bool MergedNumbers(Node node)
+    private bool MergedNumbers(Node node, bool withSelf = false, Node? building = null, MethodDef? builds = null)
     {
         if (NoMergedNumberObjects || node.Op != Op.Phi || node.In.Length == 0) return false;
+        bool number = false;
         foreach (Node input in node.In)
         {
             if (ReferenceEquals(input, node)) continue;
             if (input.IsConst) continue;
+            // (The method's own object, where the call never reads what it is handed: what the register held on the
+            // way in that set it - the call before gave a number on the others.)
+            if (withSelf && _sem.TryGetValue(input, out Sem? self) && self is SVal { Expr: HArg { Index: -1 } }) continue;
+            // (What the call being made gives, around a loop: a number where the method gives one.)
+            if (withSelf && building != null && input.Op == Op.Proj && ReferenceEquals(input.In[0], building) &&
+                builds?.ReturnType is PrimitiveSig { IsValueType: true, Element: not Rewind.Runtime.Il2CppTypeEnum.Void })
+            {
+                number = true;
+                continue;
+            }
             // (A way on which the register was set to nothing: no object either.)
             if (!NoLateMetadataInputs && (input.Op == Op.Undef || (_sem.TryGetValue(input, out Sem? nothing) && nothing is SJunk))) continue;
             // (Not translated yet - a way in from further on, around a loop: a read of a metadata slot other than a
@@ -2643,11 +2655,13 @@ public sealed partial class HirBuilder
             if (!_sem.TryGetValue(input, out Sem? s) ||
                 s is not (SVal { Type: PrimitiveSig { IsValueType: true } } or SKlass or SObjKlass or SMethod or SStatics or SRgctx or SVTable))
                 return false;
+            number = true;
         }
-        return node.In.Any(i => !i.IsConst);
+        return withSelf ? number : node.In.Any(i => !i.IsConst);
     }
 
     private static readonly bool NoLateMetadataInputs = Environment.GetEnvironmentVariable("REWIND_NO_LATE_METADATA_INPUTS") != null;
+    private static readonly bool NoMergedSelf = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_SELF") != null;
 
     private static readonly bool NoSharedGuessRefinement = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_GUESS_REFINEMENT") != null;
 

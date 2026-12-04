@@ -180,10 +180,117 @@ public sealed partial class HirBuilder
             }
             case Op.AddOvfS or Op.AddOvfU or Op.SubOvfS or Op.SubOvfU or Op.MulOvfS or Op.MulOvfU:
                 return new SVal(new HOpaque("overflows_" + n.Op.ToString()[..3].ToLowerInvariant(), IntValue(n.In[0]), IntValue(n.In[1])) { Type = _bool });
+            case Op.Bswap or Op.Popcnt or Op.Lzcnt or Op.Tzcnt or Op.Rbit when !NoBitCalls && BitOperationCall(n) is { } bitCall:
+                return new SVal(bitCall);
             default:
                 Problem($"operation {n.Op} has no translation yet");
                 return new SVal(new HOpaque(n.Op.ToString().ToLowerInvariant(), n.In.Select(Value).ToArray()) { Type = TypeForBits(n.Type) });
         }
+    }
+
+    private static readonly bool NoAddressIndexes = Environment.GetEnvironmentVariable("REWIND_NO_ADDRESS_INDEXES") != null;
+
+    /// <summary>Whether a computed index is made, through sums and products, from an address or a reference (by what is known of its operands).</summary>
+    private bool IndexFromAddresses(Node n, int depth)
+    {
+        if (depth > 12 || n.IsConst) return false;
+        // (An address taken, or a difference with an address on either side: "src - &dest[0]".)
+        bool Address(Node x) => _sem.TryGetValue(x, out Sem? s) &&
+            (s is SRef or SFrame || s is SVal { Expr: HAddressOf } || s is SVal { Type: ByRefSig or PointerSig } || s is SVal { Type: { } t } && IsReference(t));
+        if (_sem.TryGetValue(n, out Sem? own) && (own is SRef or SFrame || own is SVal { Expr: HAddressOf })) return true;
+        if (n.Op == Op.Sub && (Address(n.In[0]) || Address(n.In[1]))) return true;
+        if (n.Op is Op.Add or Op.Sub or Op.Mul or Op.Shl or Op.ZExt or Op.SExt or Op.Trunc)
+            foreach (Node input in n.In)
+                if (IndexFromAddresses(input, depth + 1)) return true;
+        return false;
+    }
+
+    /// <summary>Whether an expression computes with an address: something whose address is taken, a reference or a pointer.</summary>
+    private static bool MentionsAddress(HExpr e)
+    {
+        // (Arithmetic on an address, or an address made a number. What is read through one - a field, an element, what
+        // a pointer points at, what a call gives - is a number like any other.)
+        static bool AddressLike(HExpr x) => x is HAddressOf || x.Type is ByRefSig or PointerSig || (x.Type is { } t && IsReference(t));
+        bool Walk(HExpr x) => x switch
+        {
+            HOpaque { Text: "reference_arithmetic" or "frame" or "address" } => true,
+            HBinary b => AddressLike(b.Left) || AddressLike(b.Right) || Walk(b.Left) || Walk(b.Right),
+            HConv c => AddressLike(c.Operand) || Walk(c.Operand),
+            HUnary u => Walk(u.Operand),
+            _ => false,
+        };
+        return Walk(e);
+    }
+
+    private static readonly bool NoWideElementReads = Environment.GetEnvironmentVariable("REWIND_NO_WIDE_ELEMENT_READS") != null;
+    private static readonly bool NoBitCalls = Environment.GetEnvironmentVariable("REWIND_NO_BIT_CALLS") != null;
+
+    /// <summary>
+    /// A bit operation as the class library method that does it: the byte order reversed
+    /// (BinaryPrimitives.ReverseEndianness), the bits counted or reversed (BitOperations where there is one, else
+    /// Unity.Mathematics' math.countbits / lzcnt / tzcnt / reversebits, where the code can name it). Null where
+    /// none is there.
+    /// </summary>
+    private HExpr? BitOperationCall(Node n)
+    {
+        int bits = n.Type.Bits();
+        if (bits is not (16 or 32 or 64) || (bits == 16 && n.Op != Op.Bswap)) return null;
+        TypeSig operandType = bits switch { 16 => _ushort, 32 => _uint, _ => _ulong };
+        MethodDef? Find(string type, string name)
+        {
+            TypeDef? owner = _m.FindType(type);
+            if (owner == null || !Reachable(owner.Assembly)) return null;
+            return owner.Methods.FirstOrDefault(m => m.Name == name && m.IsStatic && m.Parameters.Length == 1 && m.Parameters[0].Type.Key == operandType.Key &&
+                                                     InlineFolding.IsAccessible(m, _method));
+        }
+        MethodDef? method = n.Op switch
+        {
+            Op.Bswap => Find("System.Buffers.Binary.BinaryPrimitives", "ReverseEndianness"),
+            Op.Popcnt => Find("System.Numerics.BitOperations", "PopCount") ?? Find("Unity.Mathematics.math", "countbits"),
+            Op.Lzcnt => Find("System.Numerics.BitOperations", "LeadingZeroCount") ?? Find("Unity.Mathematics.math", "lzcnt"),
+            Op.Tzcnt => Find("System.Numerics.BitOperations", "TrailingZeroCount") ?? Find("Unity.Mathematics.math", "tzcnt"),
+            _ => Find("Unity.Mathematics.math", "reversebits"),
+        };
+        if (method == null)
+            return n.Op == Op.Rbit && !NoInlineReversal && bits is 32 or 64 ? ReversedBits(IntValue(n.In[0]), bits) : null;
+        HExpr operand = Coerce(IntValue(n.In[0]), operandType);
+        HExpr call = new HCall { Method = method, Arguments = [operand], Type = method.ReturnType };
+        // (What the register holds: the result as wide as the operation, a count widened from an int.)
+        TypeSig wanted = TypeForBits(n.Type);
+        return call.Type?.Key == wanted.Key ? call : Coerce(call, wanted);
+    }
+
+    private static readonly bool NoInlineReversal = Environment.GetEnvironmentVariable("REWIND_NO_INLINE_REVERSAL") != null;
+
+    /// <summary>
+    /// The bits of a number in reverse order, where the class libraries have no method for it: neighbours swapped,
+    /// then pairs, nibbles, bytes, and so on up to the halves, each step in a variable of its own.
+    /// </summary>
+    private HExpr ReversedBits(HExpr value, int bits)
+    {
+        TypeSig type = bits == 32 ? _int : _long;
+        HExpr Const(long v) => bits == 32 ? new HConst(unchecked((int)v), _int) : new HConst(v, _long);
+        HExpr current = Coerce(value, type);
+        long[] masks = bits == 32
+            ? [0x55555555, 0x33333333, 0x0F0F0F0F, 0x00FF00FF]
+            : [0x5555555555555555, 0x3333333333333333, 0x0F0F0F0F0F0F0F0F, 0x00FF00FF00FF00FF, 0x0000FFFF0000FFFF];
+        int shift = 1;
+        foreach (long mask in masks)
+        {
+            HVar step = Temp(type, bits == 32 ? VT.I32 : VT.I64);
+            Emit(new HAssign(new HLocal(step) { Type = type }, current), _node?.Addr ?? 0);
+            HExpr Read() => new HLocal(step) { Type = type };
+            var down = new HBinary(HBinaryOp.And, new HBinary(HBinaryOp.ShrUn, Read(), new HConst(shift, _int)) { Type = type }, Const(mask)) { Type = type };
+            var up = new HBinary(HBinaryOp.Shl, new HBinary(HBinaryOp.And, Read(), Const(mask)) { Type = type }, new HConst(shift, _int)) { Type = type };
+            current = new HBinary(HBinaryOp.Or, down, up) { Type = type };
+            shift *= 2;
+        }
+        // (The halves swapped last.)
+        HVar last = Temp(type, bits == 32 ? VT.I32 : VT.I64);
+        Emit(new HAssign(new HLocal(last) { Type = type }, current), _node?.Addr ?? 0);
+        return new HBinary(HBinaryOp.Or,
+            new HBinary(HBinaryOp.ShrUn, new HLocal(last) { Type = type }, new HConst(shift, _int)) { Type = type },
+            new HBinary(HBinaryOp.Shl, new HLocal(last) { Type = type }, new HConst(shift, _int)) { Type = type }) { Type = type };
     }
 
     // ---- operand views -----------------------------------------------------------------------------------------
@@ -2211,8 +2318,27 @@ public sealed partial class HirBuilder
                     index = new HConst((int)(rel / elementSize), _int);
                     inside = rel % elementSize;
                 }
+                // (An index computed from addresses - "src - &dest[0]", clang reaching another object through this
+                // array's base - is no index into it.)
+                if (!NoAddressIndexes && (MentionsAddress(index) || (a.Index != null && IndexFromAddresses(a.Index, 0))))
+                    return new PUnknown($"index into {array.DisplayName} computed from addresses");
                 var element = new HElement { Array = e, Index = index, Type = array.ElementType };
                 bool isStruct = array.ElementType.Definition is { IsValueType: true, IsEnum: false } && array.ElementType is not PrimitiveSig;
+                // More bytes than one element holds, of an array of numbers: several elements at once (two floats of an
+                // array initializer stored in one go, four bytes read as an int), each in its place - not the element.
+                if (!NoWideElementReads && !isStruct && inside == 0 && size > elementSize)
+                {
+                    if (size % elementSize != 0 || size / elementSize > 8 || !IsPure(index))
+                        return new PUnknown($"{size} bytes at once of an array of {array.ElementType.DisplayName}");
+                    var elements = new List<Part>();
+                    for (int k = 0; k < size / elementSize; k++)
+                    {
+                        HExpr at = k == 0 ? index : index is HConst { Value: int start } ? new HConst(start + k, _int)
+                            : new HBinary(HBinaryOp.Add, HirCopy.Of(index), new HConst(k, _int)) { Type = _int };
+                        elements.Add(new Part(k * elementSize, elementSize, new HElement { Array = k == 0 ? e : HirCopy.Of(e), Index = at, Type = array.ElementType }));
+                    }
+                    return new PParts(elements, size);
+                }
                 if (inside == 0 && (!isStruct || size < 0 || size == elementSize)) return new PLocation(element, array.ElementType);
                 if (isStruct) return FieldPlace(element, array.ElementType, (int)inside, size);
                 return new PUnknown("partial array element access");

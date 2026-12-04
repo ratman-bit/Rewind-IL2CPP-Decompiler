@@ -35,6 +35,8 @@ public enum Op : byte
     // integer arithmetic and logic (operands and result share one type, except shifts' count)
     Add, Sub, Mul, MulHiS, MulHiU, DivS, DivU, RemS, RemU, And, Or, Xor, Shl, ShrU, ShrS, Rol, Ror, Neg, Not,
     Bswap, Popcnt, Lzcnt, Tzcnt,
+    /// <summary>The bits in reverse order (AArch64 RBIT).</summary>
+    Rbit,
 
     // integer comparisons, result I1 (greater-than forms are written by swapping operands)
     CmpEq, CmpNe, CmpLtS, CmpLeS, CmpLtU, CmpLeU,

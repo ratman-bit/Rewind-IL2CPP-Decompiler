@@ -1173,7 +1173,14 @@ public sealed partial class A64Lifter : IMachineLifter
                 SetR(i.Rd, i.Is64, _b.Raw(Op.Bswap, t, R(i.Rn, i.Is64)));
                 return;
             case A64Op.Clz:
-                SetR(i.Rd, i.Is64, _b.Raw(Op.Lzcnt, t, R(i.Rn, i.Is64)));
+            {
+                // (clz of the bits reversed: the count of trailing zeros, which is what "rbit; clz" computes.)
+                Node counted = R(i.Rn, i.Is64);
+                SetR(i.Rd, i.Is64, counted.Op == Op.Rbit && counted.Type == t ? _b.Raw(Op.Tzcnt, t, counted.In[0]) : _b.Raw(Op.Lzcnt, t, counted));
+                return;
+            }
+            case A64Op.Rbit:
+                SetR(i.Rd, i.Is64, _b.Raw(Op.Rbit, t, R(i.Rn, i.Is64)));
                 return;
             case A64Op.Madd or A64Op.Msub:
             {

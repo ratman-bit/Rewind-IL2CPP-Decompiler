@@ -2631,6 +2631,13 @@ public sealed partial class HirBuilder
         {
             if (ReferenceEquals(input, node)) continue;
             if (input.IsConst) continue;
+            // (A way on which the register was set to nothing: no object either.)
+            if (!NoLateMetadataInputs && (input.Op == Op.Undef || (_sem.TryGetValue(input, out Sem? nothing) && nothing is SJunk))) continue;
+            // (Not translated yet - a way in from further on, around a loop: a read of a metadata slot other than a
+            // string literal's is the runtime's data all the same.)
+            if (!NoLateMetadataInputs && !_sem.ContainsKey(input) && input.Op == Op.SlotValue &&
+                _m.ResolveUsageSlot((ulong)input.Imm) is { Kind: not UsageKind.StringLiteral })
+                continue;
             // (A number or a truth value, or the runtime's own data - a class, a method's record - which no object of the
             // program is either.)
             if (!_sem.TryGetValue(input, out Sem? s) ||
@@ -2639,6 +2646,8 @@ public sealed partial class HirBuilder
         }
         return node.In.Any(i => !i.IsConst);
     }
+
+    private static readonly bool NoLateMetadataInputs = Environment.GetEnvironmentVariable("REWIND_NO_LATE_METADATA_INPUTS") != null;
 
     private static readonly bool NoSharedGuessRefinement = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_GUESS_REFINEMENT") != null;
 

@@ -490,6 +490,13 @@ public sealed class MethodPipeline
         CheckShape(fn, "stack promotion");
         if (DemandedBits.Run(fn, (call, input) => ArgumentBits(call, input, fn.Regs))) DeadCode.Run(fn);
         if (LoopValues.Run(fn, ArgumentBits)) _normalizer.Cleanup(fn);
+        // (An array walked with a pointer that LoopValues found no counter for: walked with an index of its own,
+        // which LoopValues then makes one with any counter that moves the same way.)
+        if (PointerInductions.Run(fn))
+        {
+            _normalizer.Cleanup(fn);
+            if (LoopValues.Run(fn, ArgumentBits)) _normalizer.Cleanup(fn);
+        }
         CheckShape(fn, "loop values");
         if (!NoClassSplit && ClassMerges.Run(fn, IsClassOrMethodSlot,
                 fn.Regs.SharedPositions ? null : slot => _program.Model.ResolveUsageSlot(slot) != null))

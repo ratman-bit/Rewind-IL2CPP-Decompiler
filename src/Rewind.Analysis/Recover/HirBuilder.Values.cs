@@ -2171,16 +2171,62 @@ public sealed partial class HirBuilder
             if (ResolveParts(a with { Offset = a.Offset + a.Scale * IrBuilder.SImm(n), Index = null, Scale = 0 }, size) is not PLocation leaf || Open(leaf.Type)) return null;
             return (new HAddressOf(leaf.Location) { Type = _m.Sigs.ByRef(leaf.Type) }, leaf.Type);
         }
-        Node condition, whenTrue, whenFalse;
+        Node? condition = null, whenTrue, whenFalse;
+        HExpr? truth = null;
         if (n.Op == Op.Select && depth < 4 && (!NoNestedChoices || (depth == 0 && n.In[1].IsConst && n.In[2].IsConst)))
             (condition, whenTrue, whenFalse) = (n.In[0], n.In[1], n.In[2]);
         else if (n.Type == VT.I1 && depth == 0)
         {
             (condition, whenTrue, whenFalse) = (n, OneConst, ZeroConst);
         }
+        // (A truth value kept as a number - 0 or 1 - picks the second place or the first; "t ^ 1" the other way.)
+        else if (depth == 0 && !NoTruthChoices && TruthIndex(n) is { } picked)
+        {
+            truth = picked.Condition;
+            (whenTrue, whenFalse) = picked.Inverted ? (ZeroConst, OneConst) : (OneConst, ZeroConst);
+        }
         else return null;
         if (ChosenAddress(a, size, whenTrue, depth + 1) is not { } t || ChosenAddress(a, size, whenFalse, depth + 1) is not { } f || t.Type.Key != f.Type.Key) return null;
-        return (new HSelect(Condition(condition), t.Address, f.Address) { Type = t.Address.Type }, t.Type);
+        return (new HSelect(truth ?? Condition(condition!), t.Address, f.Address) { Type = t.Address.Type }, t.Type);
+    }
+
+    private static readonly bool NoTruthChoices = Environment.GetEnvironmentVariable("REWIND_NO_TRUTH_CHOICES") != null;
+
+    /// <summary>An index that is a truth value (0 or 1), or one with its bit turned ("t ^ 1"): the condition it holds.</summary>
+    private (HExpr Condition, bool Inverted)? TruthIndex(Node n)
+    {
+        bool inverted = false;
+        if (n.Op == Op.Xor && n.In.Length == 2 && n.In[1].IsConstValue(1))
+        {
+            inverted = true;
+            n = StripExtension(n.In[0]);
+        }
+        if (n.Type == VT.I1) return (Condition(n), inverted);
+        if (n.IsConst) return null;
+        if (!HoldsTruth(n, 0)) return null;
+        HExpr e = Value(n);
+        if (e is HConst) return null;
+        HExpr condition = IsBoolType(e.Type) ? e : new HCompare(HCompareOp.Ne, e, new HConst(0, e.Type ?? _int)) { Type = _bool };
+        return (condition, inverted);
+    }
+
+    /// <summary>
+    /// A value that is 0 or 1: a truth value, or a merge of truth values (a bool kept in a byte variable) - told from
+    /// what is known of them already, nothing evaluated here.
+    /// </summary>
+    private bool HoldsTruth(Node n, int depth)
+    {
+        n = StripExtension(n);
+        if (n.Type == VT.I1) return true;
+        if (n.IsConst) return n.Imm is 0 or 1;
+        if (n.Op == Op.Phi && depth < 4)
+        {
+            foreach (Node input in n.In)
+                if (!ReferenceEquals(input, n) && !HoldsTruth(input, depth + 1))
+                    return false;
+            return true;
+        }
+        return _sem.TryGetValue(n, out Sem? known) && known is SVal { Expr: var e } && IsTruthValue(e);
     }
 
     /// <summary>What is read through a choice of addresses of places: the choice of what is there.</summary>

@@ -2380,6 +2380,8 @@ public sealed partial class HirBuilder
             case SUnboxed u:
                 return new PUnboxed(u.Object, (int)a.Offset);
             case SFrame f:
+                // (An element of a fixed-size buffer in a typed stack struct: "item.children[i]".)
+                if (a.Index != null && !NoFrameFixedBuffers && FrameFixedBuffer(f.Offset + (int)a.Offset, a, size) is { } inBuffer) return inBuffer;
                 if (a.Index != null) return new PUnknown("indexed stack access");
                 return FramePlace(f.Offset + (int)a.Offset, size);
             default:
@@ -3531,6 +3533,26 @@ public sealed partial class HirBuilder
             return (exponent == 0 && fraction != 0) || (exponent == 0xFF && fraction != 0 && fraction != 0x400000);
         }
         return (lowIsFloat && Unlikely((uint)(value.UImm & 0xFFFFFFFF))) || (highIsFloat && Unlikely((uint)(value.UImm >> 32)));
+    }
+
+    private static readonly bool NoFrameFixedBuffers = Environment.GetEnvironmentVariable("REWIND_NO_FRAME_FIXED_BUFFERS") != null;
+
+    /// <summary>
+    /// An element, reached by index, of a fixed-size buffer in the typed stack struct that covers
+    /// <paramref name="offset"/>; null where no typed struct covers it, or no buffer lies there.
+    /// </summary>
+    private Place? FrameFixedBuffer(int offset, AddressParts a, int size)
+    {
+        foreach (var (start, type) in _frameTypes.OrderByDescending(kv => kv.Key))
+        {
+            if (offset < start) continue;
+            var (typeSize, _, known) = _p.Layouts.SizeOf(type);
+            if (!known || offset >= start + Math.Max(1, typeSize)) continue;
+            if (!IsStructType(type)) return null;
+            var local = new HLocal(FrameVar(start, type)) { Type = type };
+            return FixedBufferPlace(local, type, a with { Offset = offset - start }, size);
+        }
+        return null;
     }
 
     private Place FramePlace(int offset, int size)

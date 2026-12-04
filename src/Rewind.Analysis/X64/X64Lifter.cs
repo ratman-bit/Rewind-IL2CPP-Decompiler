@@ -481,6 +481,7 @@ public sealed class X64Lifter : IMachineLifter
     internal static readonly int[] CalleeSaved = [3, 5, 6, 7, 12, 13, 14, 15];
     private static readonly bool NoTailStackFix = Environment.GetEnvironmentVariable("REWIND_NO_TAIL_STACK_ARGS") != null;
     private static readonly bool NoSharedFuncletReturns = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_FUNCLET_RETURNS") != null;
+    private static readonly bool NoPastedTailResults = Environment.GetEnvironmentVariable("REWIND_NO_PASTED_TAIL_RESULTS") != null;
 
     /// <summary>The first instruction after the prologue (register homing, pushes, frame allocation).</summary>
     private ulong PrologueEnd(ulong start)
@@ -1558,7 +1559,10 @@ public sealed class X64Lifter : IMachineLifter
                 // Pasted code ending in a jump to another function: that function returns where the pasted
                 // code would have. Popping the return address first leaves the stack as the jump leaves it.
                 SetVar(VarRsp, _b.Add(Var(VarRsp), _b.Const(VT.I64, 8)));
-                EmitCall(ins, tail: false, noReturn: false);
+                Node jumpedTo = EmitCall(ins, tail: false, noReturn: false);
+                // (What that function returns is what the pasted code returns: rax and the other registers it
+                // changes are its, after the call, as after any other.)
+                if (!NoPastedTailResults) AfterCall(jumpedTo, _lastCallReturn, ClobberedBy(ins));
                 SetVar(VarRsp, _savedRsp[_returnOwner[block]]);
                 _b.Raw(Op.Jump, VT.None);
                 return true;

@@ -99,16 +99,52 @@ public static class StackPromotion
                     if (others.Any(r => r.Offset < at + 8 && at < (long)r.Offset + r.Size)) continue;
                     // What was stored for this call: the last store to the slot before it, in straight-line code.
                     Node? store = null;
+                    bool open = true;
                     for (int j = k - 1; j >= 0; j--)
                     {
                         Node m = b.Nodes[j];
                         if (m.Dead) continue;
-                        if (m.Op is Op.Call or Op.TailCall) break;
+                        if (m.Op is Op.Call or Op.TailCall) { open = false; break; }
                         if (m.Op != Op.Store || !Stack(m.In[0], out int to)) continue;
                         int size = m.In[1].Type.Bytes();
                         if (to >= at + 8 || at >= to + size) continue;
                         if (to == at && size is 1 or 2 && m.In[1].Type.IsInt()) store = m;
+                        open = false;
                         break;
+                    }
+                    // (Nothing in the block before the call: what each way in stored last, where every way in ends
+                    // there - the argument written on each of two ways to one call.)
+                    if (store == null && open && !NoMergedSmallArguments && StoredOnEachWay(b, at) is { } stores)
+                    {
+                        var values = new Node[stores.Length];
+                        for (int w = 0; w < stores.Length; w++)
+                        {
+                            Block p = b.Preds[w];
+                            Node stored = stores[w].In[1];
+                            if (stored.IsConst)
+                            {
+                                values[w] = fn.NewNode(Op.Const, VT.I64, null);
+                                values[w].Imm = (long)stored.UImm;
+                            }
+                            else
+                            {
+                                values[w] = fn.NewNode(Op.ZExt, VT.I64, p, stored);
+                                values[w].Addr = stores[w].Addr;
+                                p.Nodes.Insert(p.Nodes.Count != 0 && p.Nodes[^1].IsTerminator ? p.Nodes.Count - 1 : p.Nodes.Count, values[w]);
+                            }
+                            stores[w].Dead = true;
+                            p.Nodes.Remove(stores[w]);
+                        }
+                        Node merged = fn.NewNode(Op.Phi, VT.I64, b, values);
+                        merged.Addr = call.Addr;
+                        b.Phis.Add(merged);
+                        call.In[i] = merged;
+                        bool read = false;
+                        foreach (Node n in b.Nodes)
+                            if (!n.Dead && !ReferenceEquals(n, load) && Array.IndexOf(n.In, load) >= 0) { read = true; break; }
+                        if (!read) load.Dead = true;
+                        any = true;
+                        continue;
                     }
                     if (store == null) continue;
                     Node value = store.In[1];
@@ -136,7 +172,35 @@ public static class StackPromotion
             }
             if (any) b.Nodes.RemoveAll(n => n.Dead);
         }
+
+        // The store of a small argument each way into the block ends with, the ways going nowhere else; null
+        // where a way ends otherwise.
+        Node[]? StoredOnEachWay(Block b, int at)
+        {
+            if (b.Preds.Count < 2 || b.Preds.Contains(b)) return null;
+            var stores = new Node[b.Preds.Count];
+            for (int w = 0; w < b.Preds.Count; w++)
+            {
+                Block p = b.Preds[w];
+                if (p.Succs.Count != 1 || p.Scope != b.Scope || b.Preds.IndexOf(p) != w) return null;
+                for (int j = p.Nodes.Count - 1; j >= 0 && stores[w] == null; j--)
+                {
+                    Node m = p.Nodes[j];
+                    if (m.Dead || m.IsTerminator && m.Op == Op.Jump) continue;
+                    if (m.Op is Op.Call or Op.TailCall || m.IsTerminator) return null;
+                    if (m.Op != Op.Store || !Stack(m.In[0], out int to)) continue;
+                    int size = m.In[1].Type.Bytes();
+                    if (to >= at + 8 || at >= to + size) continue;
+                    if (to != at || size is not (1 or 2) || !m.In[1].Type.IsInt()) return null;
+                    stores[w] = m;
+                }
+                if (stores[w] == null || stores[w].In[1].Type != stores[0].In[1].Type) return null;
+            }
+            return stores;
+        }
     }
+
+    private static readonly bool NoMergedSmallArguments = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_SMALL_ARGUMENTS") != null;
 
     /// <param name="escapeExtent">
     /// For a stack address used as input <c>index</c> of <c>user</c> (a call argument, typically): how many

@@ -16,6 +16,7 @@ public static class ParkedAddresses
 {
     private static readonly bool Tracing = Environment.GetEnvironmentVariable("REWIND_PARK_TRACE") != null;
     private static readonly bool NoPartialParks = Environment.GetEnvironmentVariable("REWIND_NO_PARTIAL_PARKS") != null;
+    private static readonly bool NoAlignedOrs = Environment.GetEnvironmentVariable("REWIND_NO_ALIGNED_ORS") != null;
 
     private static void Trace(string text)
     {
@@ -39,6 +40,24 @@ public static class ParkedAddresses
             foreach (Block b in fn.Blocks)
                 foreach (Node n in b.Nodes)
                 {
+                    // A stack address with low bits set by "or": the bits the stack pointer's alignment leaves
+                    // clear (16 bytes; AArch64 keeps the stack pointer aligned, x64 is 8 past at entry) - an addition.
+                    if (!NoAlignedOrs && !n.Dead && n.Op == Op.Or && n.Type == VT.I64 && n.In[1].IsConst &&
+                        (ReferenceEquals(n.In[0], sp0) || n.In[0] is { Op: Op.Add, Dead: false } added && ReferenceEquals(added.In[0], sp0) && added.In[1].IsConst))
+                    {
+                        long k = ReferenceEquals(n.In[0], sp0) ? 0 : IrBuilder.SImm(n.In[0].In[1]);
+                        long bits = IrBuilder.SImm(n.In[1]);
+                        long entry = fn.Regs.SharedPositions ? 8 : 0;
+                        if (bits is > 0 and < 16 && ((k + entry) & 15 & bits) == 0)
+                        {
+                            Node aligned = fn.NewNode(Op.Const, VT.I64, null);
+                            aligned.Imm = k + bits;
+                            n.Op = Op.Add;
+                            n.In = [sp0, aligned];
+                            changed = true;
+                        }
+                        continue;
+                    }
                     if (n.Dead || n.Op is not (Op.Add or Op.Sub) || n.Type != VT.I64 || !n.In[1].IsConst) continue;
                     if (n.In[0] is not { Op: Op.Add, Dead: false } inner || !ReferenceEquals(inner.In[0], sp0) || !inner.In[1].IsConst) continue;
                     Node sum = fn.NewNode(Op.Const, VT.I64, null);

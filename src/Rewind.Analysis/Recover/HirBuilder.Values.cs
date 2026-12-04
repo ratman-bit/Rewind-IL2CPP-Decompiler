@@ -2148,18 +2148,52 @@ public sealed partial class HirBuilder
             return derived;
         // "(left ? this.a : this.b)": the compiler reads or writes one field at an offset it selects. Each way is
         // a place of its own; the access goes to whichever the condition picks.
-        if (place is PUnknown && a.Base != null && a.Index != null && a.Scale > 0 && TwoWay(a.Index) is { } choice &&
-            ResolveParts(a with { Offset = a.Offset + a.Scale * choice.WhenTrue, Index = null, Scale = 0 }, size) is PLocation whenTrue &&
-            ResolveParts(a with { Offset = a.Offset + a.Scale * choice.WhenFalse, Index = null, Scale = 0 }, size) is PLocation whenFalse &&
-            whenTrue.Type.Key == whenFalse.Type.Key && !Open(whenTrue.Type))
-        {
-            TypeSig reference = _m.Sigs.ByRef(whenTrue.Type);
-            var pick = new HSelect(Condition(choice.Condition), new HAddressOf(whenTrue.Location) { Type = reference },
-                new HAddressOf(whenFalse.Location) { Type = reference }) { Type = reference };
-            return new PLocation(new HDeref(pick) { Type = whenTrue.Type }, whenTrue.Type);
-        }
+        // (A choice made of choices - "(empty ? this.c : (left ? this.a : this.b))" - picks among them the same way.)
+        if (place is PUnknown && a.Base != null && a.Index != null && a.Scale > 0 && ChosenAddress(a, size, a.Index, 0) is { } chosen &&
+            chosen.Address.Type is ByRefSig { ElementType: { } element })
+            return new PLocation(new HDeref(chosen.Address) { Type = element }, element);
         return place;
     }
+
+    private static readonly bool NoNestedChoices = Environment.GetEnvironmentVariable("REWIND_NO_NESTED_CHOICES") != null;
+
+    /// <summary>
+    /// The address of the field an offset chosen by conditions picks: "&amp;place" for a constant, "c ? a : b" for
+    /// a choice (each way itself a constant, or - nested - a choice). Null where a way names no field, or the ways
+    /// name fields of different types.
+    /// </summary>
+    private (HExpr Address, TypeSig Type)? ChosenAddress(AddressParts a, int size, Node index, int depth)
+    {
+        Node n = StripExtension(index);
+        if (n.IsConst)
+        {
+            if (depth == 0) return null;
+            if (ResolveParts(a with { Offset = a.Offset + a.Scale * IrBuilder.SImm(n), Index = null, Scale = 0 }, size) is not PLocation leaf || Open(leaf.Type)) return null;
+            return (new HAddressOf(leaf.Location) { Type = _m.Sigs.ByRef(leaf.Type) }, leaf.Type);
+        }
+        Node condition, whenTrue, whenFalse;
+        if (n.Op == Op.Select && depth < 4 && (!NoNestedChoices || (depth == 0 && n.In[1].IsConst && n.In[2].IsConst)))
+            (condition, whenTrue, whenFalse) = (n.In[0], n.In[1], n.In[2]);
+        else if (n.Type == VT.I1 && depth == 0)
+        {
+            (condition, whenTrue, whenFalse) = (n, OneConst, ZeroConst);
+        }
+        else return null;
+        if (ChosenAddress(a, size, whenTrue, depth + 1) is not { } t || ChosenAddress(a, size, whenFalse, depth + 1) is not { } f || t.Type.Key != f.Type.Key) return null;
+        return (new HSelect(Condition(condition), t.Address, f.Address) { Type = t.Address.Type }, t.Type);
+    }
+
+    /// <summary>What is read through a choice of addresses of places: the choice of what is there.</summary>
+    private static HExpr? ChosenValue(HExpr pointer, TypeSig type) => pointer switch
+    {
+        HAddressOf address => address.Target,
+        HSelect { WhenTrue: var t, WhenFalse: var f } choice when ChosenValue(t, type) is { } x && ChosenValue(f, type) is { } y =>
+            new HSelect(choice.Condition, x, y) { Type = type },
+        _ => null,
+    };
+
+    private static readonly Node OneConst = new() { Op = Op.Const, Type = VT.I64, Imm = 1 };
+    private static readonly Node ZeroConst = new() { Op = Op.Const, Type = VT.I64, Imm = 0 };
 
     private static readonly bool NoConstrainedDescriptors = Environment.GetEnvironmentVariable("REWIND_NO_CONSTRAINED_DESCRIPTORS") != null;
 
@@ -2827,9 +2861,9 @@ public sealed partial class HirBuilder
         }
         switch (place)
         {
-            case PLocation { Location: HDeref { Pointer: HSelect { WhenTrue: HAddressOf first, WhenFalse: HAddressOf second } either } } picked:
-                // Reading through a selected address is selecting between the two values.
-                return new SVal(new HSelect(either.Condition, first.Target, second.Target) { Type = picked.Type });
+            case PLocation { Location: HDeref { Pointer: HSelect either } } picked when ChosenValue(either, picked.Type) is { } value:
+                // Reading through a selected address is selecting between the values.
+                return new SVal(value);
             case PLocation loc:
             {
                 HExpr read = loc.Location is { Type: null } ? WithType(loc.Location, loc.Type) : loc.Location;

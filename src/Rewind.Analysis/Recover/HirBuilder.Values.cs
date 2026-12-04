@@ -2074,6 +2074,37 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoLastingBytes = Environment.GetEnvironmentVariable("REWIND_NO_LASTING_BYTES") != null;
+    private static readonly bool NoActiveExceptions = Environment.GetEnvironmentVariable("REWIND_NO_ACTIVE_EXCEPTIONS") != null;
+
+    /// <summary>Where the method keeps its stack of active exceptions (the stack offset of its first entry).</summary>
+    private readonly HashSet<int> _activeExceptionArrays = [];
+    private int _lastActiveArray;
+
+    /// <summary>
+    /// An entry of the stack of active exceptions IL2CPP keeps in a method with catch clauses: stack memory indexed
+    /// by a count, eight bytes an entry. A push writes entry [count]; what is read is the top, entry [count - 1].
+    /// </summary>
+    private bool ActiveExceptionSlot(Node address, bool push)
+    {
+        AddressParts a = Decompose(address);
+        if (a.BaseSem is not SFrame f || a.Index == null || a.Scale != 8) return false;
+        int at = f.Offset + (int)a.Offset;
+        if (push)
+        {
+            _lastActiveArray = at;
+            return true;
+        }
+        return _activeExceptionArrays.Contains(at + 8) || _activeExceptionArrays.Contains(at);
+    }
+
+    /// <summary>The top of the stack of active exceptions, read inside a catch clause: the exception that clause caught.</summary>
+    private Sem? ActiveExceptionRead(Node load)
+    {
+        if (NoActiveExceptions || _activeExceptionArrays.Count == 0 || load.Type != VT.I64 || !ActiveExceptionSlot(load.In[0], push: false)) return null;
+        int scope = _block.Scope;
+        if (scope < 0 || (scope & 1) == 0 || !_h.TryRegions.TryGetValue(scope >> 1, out HTryRegion? region) || region.Exception == null) return null;
+        return new SVal(new HLocal(region.Exception) { Type = region.Exception.Type });
+    }
     private static readonly bool NoTestedFields = Environment.GetEnvironmentVariable("REWIND_NO_TESTED_FIELDS") != null;
 
     /// <summary>
@@ -2895,6 +2926,7 @@ public sealed partial class HirBuilder
             return new SVal(new HLocal(exception) { Type = exception.Type });
         }
         if (ClassDataLoad(n) is { } classData) return classData;
+        if (ActiveExceptionRead(n) is { } caughtNow) return caughtNow;
         if (!NoLiteralChoices && n.Type == VT.I64 && n.In[0].Op == Op.Select && LiteralChoice(n, n.In[0], 0) is { } choice) return new SVal(choice);
         Place place = ResolvePlace(n.In[0], n.Type.Bytes());
         // A word read where only its low bytes are used (cut down wherever it goes: the gap after a field read
@@ -3102,6 +3134,14 @@ public sealed partial class HirBuilder
         if (!NoSharedGenerics && AllocaShaped(valueNode) && IsFrameAddress(n.In[0], out _) && Peek(valueNode) is SAlloca { Boxed: true }) return;
         if (!NoSharedGenerics && InvokerArgumentStore(n)) return;
         int size = valueNode.Type.Bytes();
+        // The exception a catch clause caught, pushed onto the method's stack of active exceptions (IL2CPP's
+        // bookkeeping for "throw;"): no store of the program's.
+        if (!NoActiveExceptions && size == 8 && ActiveExceptionSlot(n.In[0], push: true) && Eval(valueNode) is SVal { Expr: HLocal { Variable: var pushed } } &&
+            _h.TryRegions.Values.Any(r => ReferenceEquals(r.Exception, pushed)))
+        {
+            _activeExceptionArrays.Add(_lastActiveArray);
+            return;
+        }
         // A class written to stack memory is the header of a value boxed in place. Where that memory is a typed
         // struct, the struct is another lifetime of the same bytes.
         if (valueNode.Op == Op.SlotValue && IsFrameAddress(n.In[0], out int headerAt) && FrameObjectAt(headerAt) is int reused &&

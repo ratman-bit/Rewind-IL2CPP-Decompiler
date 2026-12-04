@@ -2722,6 +2722,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoNestedChoices = Environment.GetEnvironmentVariable("REWIND_NO_NESTED_CHOICES") != null;
+    private static readonly bool NoMergedChoices = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_CHOICES") != null;
 
     /// <summary>
     /// The address of the field an offset chosen by conditions picks: "&amp;place" for a constant, "c ? a : b" for
@@ -2736,6 +2737,33 @@ public sealed partial class HirBuilder
             if (depth == 0) return null;
             if (ResolveParts(a with { Offset = a.Offset + a.Scale * IrBuilder.SImm(n), Index = null, Scale = 0 }, size) is not PLocation leaf || Open(leaf.Type)) return null;
             return (new HAddressOf(leaf.Location) { Type = _m.Sigs.ByRef(leaf.Type) }, leaf.Type);
+        }
+        // (An offset set on each way to the read - "m = 108" on one, "m = 116" on the other - picks by the value it
+        // holds: "m == 108 ? this.a : this.b". See also Passes.MergedOffsets, which reads on each way where it can.)
+        // (Not in stack memory: the method may write it through computed addresses this would not see.)
+        if (!NoMergedChoices && n.Op == Op.Phi && depth < 4 && n.In.Length >= 2 && n.In.All(i => i.IsConst) && a.BaseSem is not SFrame)
+        {
+            var values = n.In.Select(IrBuilder.SImm).Distinct().ToList();
+            if (values.Count is < 2 or > 8) return null;
+            HExpr merged = Value(n);
+            // (Compared at the merge's own width: its variable is typed only once the method is translated.)
+            if (merged is HConst || n.Type is not (VT.I32 or VT.I64)) return null;
+            TypeSig heldType = n.Type == VT.I64 ? _long : _int;
+            (HExpr Address, TypeSig Type)? chain = null;
+            for (int i = values.Count - 1; i >= 0; i--)
+            {
+                if (ChosenAddress(a, size, new Node { Op = Op.Const, Type = VT.I64, Imm = values[i] }, depth + 1) is not { } leaf) return null;
+                if (chain is not { } rest)
+                {
+                    chain = leaf;
+                    continue;
+                }
+                if (leaf.Type.Key != rest.Type.Key) return null;
+                object constant = ReferenceEquals(heldType, _long) ? values[i] : (object)(int)values[i];
+                HExpr test = new HCompare(HCompareOp.Eq, merged, new HConst(constant, heldType)) { Type = _bool };
+                chain = (new HSelect(test, leaf.Address, rest.Address) { Type = leaf.Address.Type }, leaf.Type);
+            }
+            return chain;
         }
         Node? condition = null, whenTrue, whenFalse;
         HExpr? truth = null;

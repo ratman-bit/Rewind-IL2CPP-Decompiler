@@ -468,6 +468,8 @@ public sealed class MethodPipeline
         }
         // (A delegate invoked where ways meet, its fields read on each way: read from the merged delegate.)
         if (DelegateFieldOffsets() is var (invokeAt, methodAt, codeAt) && MergedDelegates.Run(fn, invokeAt, methodAt, [codeAt])) DeadCode.Run(fn);
+        // (A field chosen by the way taken, read once through an offset set on each way: read on each way.)
+        if (MergedOffsets.Run(fn)) DeadCode.Run(fn);
         if (MergedAddresses.Run(fn, _program.Helpers, ByValueExtent, self))
         {
             DeadCode.Run(fn);

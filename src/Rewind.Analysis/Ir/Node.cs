@@ -277,6 +277,12 @@ public sealed class Function
     public int NextId;
     public List<string> Problems = [];
 
+    /// <summary>
+    /// Stores partly written again before anything reads them: of each, the bytes that last, as an offset into
+    /// the store and a count (see Passes.OverwrittenBytes). Null when there are none.
+    /// </summary>
+    public Dictionary<Node, (int Skip, int Bytes)>? LastingBytes;
+
     /// <summary>Entry values of machine registers, keyed by variable number (see the lifter's register map).</summary>
     public Dictionary<int, Node> Params = [];
 

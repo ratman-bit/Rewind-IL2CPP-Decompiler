@@ -2051,6 +2051,29 @@ public sealed partial class HirBuilder
         return null;
     }
 
+    /// <summary>
+    /// The place of the bytes of a store that last (Passes.OverwrittenBytes: the rest is written again before
+    /// anything reads it); null where the store has no such note.
+    /// </summary>
+    private Place? LastingPlace(Node store)
+    {
+        if (NoLastingBytes || _fn.LastingBytes is not { } lasting || !lasting.TryGetValue(store, out var kept)) return null;
+        AddressParts a = Decompose(store.In[0]);
+        if (a.Scale < 0) return null;
+        Node? outer = _placeAddress;
+        _placeAddress = store.In[0];
+        try
+        {
+            return ResolveParts(a with { Offset = a.Offset + kept.Skip }, kept.Bytes);
+        }
+        finally
+        {
+            _placeAddress = outer;
+        }
+    }
+
+    private static readonly bool NoLastingBytes = Environment.GetEnvironmentVariable("REWIND_NO_LASTING_BYTES") != null;
+
     private Place ResolvePlace(Node address, int size)
     {
         AddressParts a = Decompose(address);
@@ -2735,6 +2758,22 @@ public sealed partial class HirBuilder
         if (ClassDataLoad(n) is { } classData) return classData;
         if (!NoLiteralChoices && n.Type == VT.I64 && n.In[0].Op == Op.Select && LiteralChoice(n, n.In[0], 0) is { } choice) return new SVal(choice);
         Place place = ResolvePlace(n.In[0], n.Type.Bytes());
+        // A word read where only its low bytes are used (cut down wherever it goes: the gap after a field read
+        // with the half of the next one, and only the gap copied on): what those bytes are.
+        if (!NoCutReads && place is PUnknown && n.Type.Bytes() > 1 && _uses.TryGetValue(n, out List<Node>? readers) && readers.Count != 0 &&
+            readers.All(r => r.Op == Op.Trunc && r.Type.IsInt() && r.Type != VT.I1) && readers.Max(r => r.Type.Bytes()) is var used && used < n.Type.Bytes() &&
+            ResolvePlace(n.In[0], used) is not PUnknown and var cut)
+            place = cut;
+        // A word read only to be copied into stores whose lasting bytes are a gap between fields (see EmitStore):
+        // what it reads there is nothing either.
+        if (place is PUnknown && _fn.LastingBytes is { } lasting && _uses.TryGetValue(n, out List<Node>? copies) && copies.Count != 0 &&
+            copies.All(u => u.Op == Op.Store && ReferenceEquals(u.In[1], n) && !ReferenceEquals(u.In[0], n) && lasting.TryGetValue(u, out var kept) &&
+                            kept == lasting[copies[0]] && ResolvePlace(u.In[0], n.Type.Bytes()) is PUnknown && LastingPlace(u) is PInternal) &&
+            lasting.TryGetValue(copies[0], out var same))
+        {
+            AddressParts read = Decompose(n.In[0]);
+            if (read.Scale >= 0 && ResolveParts(read with { Offset = read.Offset + same.Skip }, same.Bytes) is PInternal) return SJunk.Instance;
+        }
         switch (place)
         {
             case PLocation { Location: HDeref { Pointer: HSelect { WhenTrue: HAddressOf first, WhenFalse: HAddressOf second } either } } picked:
@@ -2883,6 +2922,7 @@ public sealed partial class HirBuilder
 
     private static readonly bool NoLowHalves = Environment.GetEnvironmentVariable("REWIND_NO_LOW_HALVES") != null;
     private static readonly bool NoNarrowReads = Environment.GetEnvironmentVariable("REWIND_NO_NARROW_READS") != null;
+    private static readonly bool NoCutReads = Environment.GetEnvironmentVariable("REWIND_NO_CUT_READS") != null;
     private static readonly bool NoUnreadHalves = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_HALVES") != null;
 
     /// <summary>A struct of four bytes or fewer: in a 64-bit slot it is in the low half.</summary>
@@ -2929,6 +2969,10 @@ public sealed partial class HirBuilder
             Eval(valueNode) is SKlass { Type.IsValueType: true })
             FrameConflicts.Add(reused);
         Place place = ResolvePlace(n.In[0], size);
+        // A word that names no place at its width, the rest of it written again before anything reads it: where
+        // what lasts is the gap between two fields (the word ran from the gap into the next field, stored whole
+        // right after), it writes nothing of the program's.
+        if (place is PUnknown && LastingPlace(n) is PInternal) return;
         // Bytes of untyped stack memory copied into bytes of a struct: the stack memory is a copy of that struct
         // (a struct built on the stack field by field, then copied out eight bytes at a time).
         // (Only from the struct's first bytes: where just a later part of it was put together on the stack, the

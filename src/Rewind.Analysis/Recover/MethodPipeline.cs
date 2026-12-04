@@ -474,6 +474,8 @@ public sealed class MethodPipeline
             DeadCode.Run(fn);
         }
         _normalizer.Cleanup(fn);
+        // (A struct copied in words that run into the next field, stored whole right after: which bytes last.)
+        OverwrittenBytes.Run(fn);
         CheckShape(fn, "stack promotion");
         if (DemandedBits.Run(fn, (call, input) => ArgumentBits(call, input, fn.Regs))) DeadCode.Run(fn);
         if (LoopValues.Run(fn, ArgumentBits)) _normalizer.Cleanup(fn);

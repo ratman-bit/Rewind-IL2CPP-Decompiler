@@ -5,7 +5,7 @@ namespace Rewind.Analysis.Passes;
 /// <summary>
 /// A delegate invoked after ways meet, each way having read the delegate's fields itself.
 ///
-/// "onFailed?.Invoke(code, message)" written on two ways is one call where they meet: each way reads the
+/// "onDone?.Invoke(code, text)" written on two ways is one call where they meet: each way reads the
 /// delegate's code pointer, method record and target code out of its own read of the field, and only those
 /// values are merged. The call then goes through a merged code pointer, which is no delegate's invocation.
 /// A delegate's fields are set when it is made and never changed, so reading them where the ways meet, from the

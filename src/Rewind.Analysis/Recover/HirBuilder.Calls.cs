@@ -2665,6 +2665,7 @@ public sealed partial class HirBuilder
 
     private static readonly bool NoLateMetadataInputs = Environment.GetEnvironmentVariable("REWIND_NO_LATE_METADATA_INPUTS") != null;
     private static readonly bool NoMergedSelf = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_SELF") != null;
+    private static readonly bool NoOuterThis = Environment.GetEnvironmentVariable("REWIND_NO_OUTER_THIS") != null;
     private static readonly bool NoLocalVirtualPointers = Environment.GetEnvironmentVariable("REWIND_NO_LOCAL_VIRTUAL_POINTERS") != null;
 
     private static readonly bool NoSharedGuessRefinement = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_GUESS_REFINEMENT") != null;
@@ -2753,7 +2754,16 @@ public sealed partial class HirBuilder
         if (here.Count == 1) return Value(here[0]);
         if (here.Count > 1 || _method.IsStatic || _method.DeclaringType.IsValueType) return null;
         TypeSig own = _method.DeclaringType.Sig;
-        if (!FitsCall(own, declaring)) return null;
+        if (!FitsCall(own, declaring))
+        {
+            // A method of the class a compiler-made class works for - an async method's or an iterator's state
+            // machine, a lambda's closure - called from it: the object that class keeps of the other ("<>4__this").
+            // (The method never reads its object: any of its class does the same; this one is the source's.)
+            if (!NoOuterThis && _method.DeclaringType.Fields.FirstOrDefault(f => !f.IsStatic && f.Name == "<>4__this") is { } outer &&
+                outer.Type is { } outerType && !Open(outerType) && FitsCall(outerType, declaring))
+                return new HField { Object = new HArg(-1) { Type = own }, Field = outer, DeclaringType = own, Type = outerType };
+            return null;
+        }
         // "this" - unless an object of a class the call can be made on is checked somewhere: what the other checks
         // are is looked at once everything is built (worked out ahead, a value not built yet would keep what it
         // was taken for). See SettleUnkeptObjects.

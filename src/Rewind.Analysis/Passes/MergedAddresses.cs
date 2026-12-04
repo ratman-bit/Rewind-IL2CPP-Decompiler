@@ -26,6 +26,7 @@ public static class MergedAddresses
     private static readonly bool NoOtherAddresses = Environment.GetEnvironmentVariable("REWIND_NO_OTHER_ADDRESSES") != null;
     private static readonly bool NoSplitEdges = Environment.GetEnvironmentVariable("REWIND_NO_SPLIT_EDGES") != null;
     private static readonly bool NoSelfChoices = Environment.GetEnvironmentVariable("REWIND_NO_SELF_CHOICES") != null;
+    private static readonly bool NoApartStores = Environment.GetEnvironmentVariable("REWIND_NO_APART_STORES") != null;
 
     /// <param name="byValueExtent">
     /// For an address handed as input <c>index</c> of a call: the size of the struct the call takes by value
@@ -178,14 +179,25 @@ public static class MergedAddresses
                 return AtEnd(p, fn.NewNode(Op.Add, VT.I64, null, phi.In[i], b0.Const(VT.I64, offset)));
             }
 
-            // Nothing is written before the reads: what they see is what each way in left.
+            // Nothing is written before the reads: what they see is what each way in left. (A store to stack memory
+            // apart from every slot read - the next stack argument of the call, say - changes nothing they see.)
             var reads = new HashSet<Node>(loads.Select(l => l.Load).Concat(copies.Select(c => c.Call)).Concat(byValue.Select(c => c.Call)));
+            long readFrom = Math.Min(loads.Count == 0 ? 0 : loads.Min(l => l.Offset), 0);
+            long readTo = new[] { loads.Count == 0 ? 0 : loads.Max(l => l.Offset + l.Load.Type.Bytes()), copies.Count == 0 ? 0 : copies.Max(c => (long)c.Bytes),
+                byValue.Count == 0 ? 0 : byValue.Max(c => (long)c.Bytes) }.Max();
+            bool Apart(Node store)
+            {
+                if (NoApartStores || offsets.Any(o => o == null) || Stack(store.In[0]) is not int at) return false;
+                int bytes = store.In[1].Type.Bytes();
+                return offsets.All(o => at + bytes <= o!.Value + readFrom || at >= o!.Value + readTo);
+            }
             int seen = 0;
             foreach (Node n in m.Nodes)
             {
                 if (n.Dead) continue;
                 if (reads.Contains(n)) seen++;
                 if (seen == reads.Count) break;
+                if (n.Op == Op.Store && Apart(n)) continue;
                 if (n.Op is Op.Store or Op.Call || n.IsTerminator) return false;
             }
             if (seen != reads.Count) return false;

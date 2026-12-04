@@ -1947,6 +1947,34 @@ public sealed partial class HirBuilder
         List<MethodDef>? alternatives, bool skipFirst, Node? receiverOverride = null, int shift = 0, bool listed = false, bool bufferFirst = false,
         IReadOnlyDictionary<int, long>? fixedArguments = null)
     {
+        // (The arguments of a delegate's constructor are being read: a virtual method looked up on a variable names
+        // the delegate's method - see VirtualPointer.)
+        bool delegateConstructor = method.Name == ".ctor" && IsDelegateClass(method.DeclaringType);
+        if (delegateConstructor) _delegateConstruction++;
+        try
+        {
+            BuildCallCore(call, method, classArgs, methodArgs, isVirtual, tail, alternatives, skipFirst, receiverOverride, shift, listed, bufferFirst, fixedArguments);
+        }
+        finally
+        {
+            if (delegateConstructor) _delegateConstruction--;
+        }
+    }
+
+    private int _delegateConstruction;
+
+    private static bool IsDelegateClass(TypeDef type)
+    {
+        int guard = 0;
+        for (TypeDef? t = type.BaseType?.Definition; t != null && guard++ < 32; t = t.BaseType?.Definition)
+            if (t.Name == "MulticastDelegate" && t.Namespace == "System") return true;
+        return false;
+    }
+
+    private void BuildCallCore(Node call, MethodDef method, TypeSig[] classArgs, TypeSig[] methodArgs, bool isVirtual, bool tail,
+        List<MethodDef>? alternatives, bool skipFirst, Node? receiverOverride, int shift, bool listed, bool bufferFirst,
+        IReadOnlyDictionary<int, long>? fixedArguments)
+    {
         MethodAbi abi = _p.Abi.For(method, classArgs, methodArgs);
         bool classTold = false, methodTold = false;
 
@@ -2325,7 +2353,10 @@ public sealed partial class HirBuilder
         }
         MethodDef first = ways[0];
         foreach (MethodDef m in ways)
-            if (m.Parameters.Length != first.Parameters.Length || m.ReturnType.Key != first.ReturnType.Key ||
+            if (m.Parameters.Length != first.Parameters.Length ||
+                // (Results of different classes - an overriding getter's narrower one, say - are each a reference:
+                // what the calls give is their common class.)
+                (m.ReturnType.Key != first.ReturnType.Key && (NoJoinedDispatchResults || !IsReference(m.ReturnType) || !IsReference(first.ReturnType))) ||
                 m.Parameters.Zip(first.Parameters).Any(p => p.First.Type.Key != p.Second.Type.Key))
                 return null;
         return ways;
@@ -2390,7 +2421,8 @@ public sealed partial class HirBuilder
         var chosen = new HLocal(which) { Type = _int };
         // (What the calls give, where it is used: one variable each way sets - see DispatchResult.)
         Node? resultNode = tail ? null : DispatchResult(call, methods);
-        HVar? result = resultNode != null ? _h.NewLocal(methods[0].ReturnType, "r") : null;
+        TypeSig resultType = methods.Skip(1).Aggregate(methods[0].ReturnType, (joined, m) => m.ReturnType.Key == joined.Key ? joined : JoinTypes(joined, m.ReturnType));
+        HVar? result = resultNode != null ? _h.NewLocal(resultType, "r") : null;
         if (arms.Length == 2) Emit(new HBranch(new HCompare(HCompareOp.Eq, chosen, new HConst(0, _int)) { Type = _bool }, arms[0], arms[1]), call.Addr);
         else Emit(new HSwitch(chosen, arms[..^1], arms[^1]), call.Addr);
         for (int j = 0; j < arms.Length; j++)
@@ -2405,6 +2437,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoDispatchResults = Environment.GetEnvironmentVariable("REWIND_NO_DISPATCH_RESULTS") != null;
+    private static readonly bool NoJoinedDispatchResults = Environment.GetEnvironmentVariable("REWIND_NO_JOINED_DISPATCH_RESULTS") != null;
 
     /// <summary>
     /// The one result of a merged call that is used, where the methods give one value of the same plain type (a
@@ -2414,9 +2447,12 @@ public sealed partial class HirBuilder
     private Node? DispatchResult(Node call, MethodDef[] methods)
     {
         if (NoDispatchResults) return null;
-        var used = Projections(call).Where(kv => IsUsed(kv.Value)).ToList();
-        if (used.Count != 1 || used[0].Key is not (CallResult.IntReturn or CallResult.FloatLane0)) return null;
         TypeSig type = methods[0].ReturnType;
+        // (A method giving a number or a reference gives it in the integer register: what the floating-point ones
+        // hold after the call - looked at only because the call's kind was not known - is nothing of its.)
+        bool inInteger = !IsFloat(type);
+        var used = Projections(call).Where(kv => IsUsed(kv.Value) && !(inInteger && !NoJoinedDispatchResults && kv.Key != CallResult.IntReturn)).ToList();
+        if (used.Count != 1 || used[0].Key is not (CallResult.IntReturn or CallResult.FloatLane0)) return null;
         if (type is PrimitiveSig { Element: Rewind.Runtime.Il2CppTypeEnum.Void } || type.ContainsGenericParameter ||
             (type.Definition is { IsValueType: true, IsEnum: false } && type is not PrimitiveSig)) return null;
         return used[0].Value;
@@ -2431,7 +2467,9 @@ public sealed partial class HirBuilder
         // (The object the method is looked up on: an argument or a variable, read again for "ldvirtftn" - what
         // reading it changes nothing of.)
         HExpr receiver = Value(entry.Object);
-        if (receiver is not (HArg or HLocal) || (receiver is HLocal && NoLocalVirtualPointers)) return null;
+        // (A variable only where the pointer is handed straight to a delegate's constructor: kept anywhere else - in a
+        // merged value, say - "ldvirtftn" on a variable is code the C# decompiler cannot write.)
+        if (receiver is not (HArg or HLocal) || (receiver is HLocal && (NoLocalVirtualPointers || _delegateConstruction == 0))) return null;
         MethodDef? method;
         TypeSig? declaring = null;
         if (entry.Interface is { } iface)

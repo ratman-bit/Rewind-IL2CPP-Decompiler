@@ -2516,7 +2516,11 @@ public sealed partial class HirBuilder
         {
             if (ReferenceEquals(input, node)) continue;
             if (input.IsConst) continue;
-            if (!_sem.TryGetValue(input, out Sem? s) || s is not SVal { Type: PrimitiveSig { IsValueType: true } }) return false;
+            // (A number or a truth value, or the runtime's own data - a class, a method's record - which no object of the
+            // program is either.)
+            if (!_sem.TryGetValue(input, out Sem? s) ||
+                s is not (SVal { Type: PrimitiveSig { IsValueType: true } } or SKlass or SObjKlass or SMethod or SStatics or SRgctx or SVTable))
+                return false;
         }
         return node.In.Any(i => !i.IsConst);
     }

@@ -2979,12 +2979,21 @@ public sealed partial class HirBuilder
         if (abi.Return == ReturnKind.Buffer)
         {
             if (returnLocation != null) Emit(new HAssign(returnLocation, expr), call.Addr);
-            else Emit(new HEval(expr), call.Addr);
+            else
+            {
+                Emit(new HEval(expr), call.Addr);
+                if (!NoDelegateBufferResults) Problem("return buffer location not recovered");
+            }
+            // The call gives back where the result is: what is read through that is the result (as for any call).
+            if (!NoDelegateBufferResults && returnLocation != null && Projections(call).TryGetValue(CallResult.IntReturn, out Node? address))
+                _sem[address] = new SRef(returnLocation, abi.ReturnType);
             if (tail) Emit(new HReturn(_returnBuffer != null ? new HLocal(_returnBuffer) { Type = _returnBuffer.Type } : returnLocation), call.Addr);
             return;
         }
         FinishCall(call, expr, abi.Return, abi.ReturnType, tail);
     }
+
+    private static readonly bool NoDelegateBufferResults = Environment.GetEnvironmentVariable("REWIND_NO_DELEGATE_BUFFER_RESULTS") != null;
 
     // ---- runtime helpers ---------------------------------------------------------------------------------------
 

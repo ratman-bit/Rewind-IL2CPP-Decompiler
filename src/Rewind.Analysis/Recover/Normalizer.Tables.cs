@@ -31,7 +31,7 @@ public sealed partial class Normalizer
                 Node compared = index.Op is Op.ZExt or Op.SExt ? index.In[0] : index;
                 // (A truth value widened with zeros needs no check: it is 0 or 1 - "flag ? a : b" read from a
                 // table of the two.)
-                long? bound = !NoTruthIndexes && index.Op == Op.ZExt && compared.Type == VT.I1 ? 1 : Bound(b, index, compared);
+                long? bound = !NoTruthIndexes && index.Op == Op.ZExt && compared.Type == VT.I1 ? 1 : MaskBound(index) ?? Bound(b, index, compared);
                 if (bound is not long last || last >= MaxTableEntries) continue;
                 var entries = new long[last + 1];
                 if (!ReadTable(table, size, entries)) continue;
@@ -81,8 +81,19 @@ public sealed partial class Normalizer
         else if (scaled.Op == Op.Shl && scaled.In[1].IsConstValue(shift)) index = scaled.In[0];
         else if (scaled.Op == Op.Mul && scaled.In[1].IsConstValue(size)) index = scaled.In[0];
         else return false;
-        // A narrower value widened: its unsigned bound then bounds the index too.
-        return index.Op is Op.ZExt or Op.SExt && index.In[0].Type.IsInt() && index.In[0].Type.Bytes() <= 4;
+        // A narrower value widened: its unsigned bound then bounds the index too. (Or one kept to its low bits by a
+        // mask: the mask is its bound.)
+        return (index.Op is Op.ZExt or Op.SExt && index.In[0].Type.IsInt() && index.In[0].Type.Bytes() <= 4) || MaskBound(index) is not null;
+    }
+
+    private static readonly bool NoMaskedIndexes = Environment.GetEnvironmentVariable("REWIND_NO_MASKED_INDEXES") != null;
+
+    /// <summary>"x &amp; (2^k - 1)": the largest value it can be.</summary>
+    private static long? MaskBound(Node index)
+    {
+        if (NoMaskedIndexes || index.Op != Op.And || index.In.Length != 2 || !index.In[1].IsConst) return null;
+        long mask = IrBuilder.SImm(index.In[1]);
+        return mask is > 0 and < MaxTableEntries && (mask & (mask + 1)) == 0 ? mask : null;
     }
 
     /// <summary>

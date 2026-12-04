@@ -1,5 +1,6 @@
 using Rewind.Analysis.Hir;
 using Rewind.Analysis.Ir;
+using Rewind.Analysis.Runtime;
 using Rewind.Analysis.X64;
 using Rewind.Model;
 using Rewind.Runtime;
@@ -2078,6 +2079,11 @@ public sealed partial class HirBuilder
 
     /// <summary>Where the method keeps its stack of active exceptions (the stack offset of its first entry).</summary>
     private readonly HashSet<int> _activeExceptionArrays = [];
+    /// <summary>The pushes onto it: where (a store, or a call of the stack's push), which exception, onto which stack, to which entry.</summary>
+    private readonly List<ActivePush> _activePushes = [];
+    private readonly record struct ActivePush(Block Block, Node Site, HVar Exception, int Array, CountValue Entry);
+    /// <summary>Where each stack's count is kept (the stack slot its indexes are read from).</summary>
+    private readonly Dictionary<int, int> _counterOfArray = [];
     private int _lastActiveArray;
 
     /// <summary>
@@ -2101,10 +2107,349 @@ public sealed partial class HirBuilder
     private Sem? ActiveExceptionRead(Node load)
     {
         if (NoActiveExceptions || _activeExceptionArrays.Count == 0 || load.Type != VT.I64 || !ActiveExceptionSlot(load.In[0], push: false)) return null;
-        int scope = _block.Scope;
-        if (scope < 0 || (scope & 1) == 0 || !_h.TryRegions.TryGetValue(scope >> 1, out HTryRegion? region) || region.Exception == null) return null;
-        return new SVal(new HLocal(region.Exception) { Type = region.Exception.Type });
+        int array = 0;
+        CountValue entry = CountValue.Unknown;
+        bool counted = !NoCountedTops && ActiveEntry(load.In[0], out array, out entry) && entry.Known;
+        return ActiveTop(array, entry, counted);
     }
+
+    /// <summary>
+    /// The exception on top of a stack of active exceptions, entry <paramref name="entry"/> (where
+    /// <paramref name="counted"/>) of the stack at <paramref name="array"/>.
+    ///
+    /// It is the exception of the push that last wrote that entry: the entry is told by following the count through
+    /// the method, and the push is the nearest one to that entry every way here passes - when no other push to it can
+    /// come in between. That holds wherever the clause's code is: in the handler, or - the code of a catch clause run
+    /// where the function goes on after its funclet, x64 - in no handler block at all; and after a catch clause
+    /// nested in this one ended, when the top is this one's again. Without the count: inside a handler, that
+    /// handler's exception - unless the count says its push went to another entry.
+    /// </summary>
+    private Sem? ActiveTop(int array, CountValue entry, bool counted)
+    {
+        if (counted && TopOf(array, entry) is { } pushed) return new SVal(new HLocal(pushed) { Type = pushed.Type });
+        int scope = _block.Scope;
+        if (scope < 0 || (scope & 1) == 0 || !_h.TryRegions.TryGetValue(scope >> 1, out HTryRegion? region) || region.Exception is not { } caught) return null;
+        if (counted && _activePushes.Any(p => ReferenceEquals(p.Exception, caught) && p.Entry.Known && p.Entry != entry)) return null;
+        return new SVal(new HLocal(caught) { Type = caught.Type });
+    }
+
+    private HVar? TopOf(int array, CountValue entry)
+    {
+        ActivePush? nearest = null;
+        foreach (ActivePush push in _activePushes)
+        {
+            if (push.Array != array || push.Entry != entry) continue;
+            if (!ReferenceEquals(push.Block, _block) && !(_cfg.IsReachable(push.Block) && _cfg.Dominates(push.Block, _block))) continue;
+            if (nearest == null || _cfg.Dominates(nearest.Value.Block, push.Block)) nearest = push;
+        }
+        if (nearest is not { } top || OtherPushBetween(top, entry)) return null;
+        return top.Exception;
+    }
+
+    /// <summary>
+    /// The entry a call of the stack's push writes (<paramref name="delta"/> 0), or its top reads (-1): the count
+    /// before the call, as following it through the method tells.
+    /// </summary>
+    private CountValue CalledEntry(Node call, int array, int delta)
+    {
+        if (NoCountedTops) return CountValue.Unknown;
+        if (!_counterOfArray.TryGetValue(array, out int slot))
+        {
+            // (Nothing indexes it in place: the count is the first number zeroed after the entries.)
+            slot = int.MaxValue;
+            foreach (Block b in _cfg.ReversePostOrder)
+                foreach (Node n in b.Nodes)
+                    if (n.Op == Op.Store && n.In[1].IsConstValue(0) && n.In[1].Type is VT.I32 or VT.I64 && FrameSlot(n.In[0], out int at) &&
+                        at > array && (at - array) % 8 == 0 && at - array <= 128 && at < slot)
+                        slot = at;
+            if (slot == int.MaxValue) return CountValue.Unknown;
+            _counterOfArray[array] = slot;
+        }
+        if (CountFacts(slot, array) is not { } facts || !facts.TryGetValue(call, out CountValue before) || !before.Known) return CountValue.Unknown;
+        return before with { Offset = before.Offset + delta };
+    }
+
+    private static readonly bool NoCountedTops = Environment.GetEnvironmentVariable("REWIND_NO_COUNTED_TOPS") != null;
+
+    /// <summary>
+    /// What a count is at some point of the method, where it is the same on every way there: a number (Base 0), or
+    /// the count a catch handler is entered with (Base = that block's id + 1) plus Offset. The handler's own count
+    /// is the one the exception left its protected code with - unknown when that differs from place to place there
+    /// (a catch clause inside it), but the same for the pushes and reads that follow.
+    /// </summary>
+    private readonly record struct CountValue(int Base, long Offset)
+    {
+        public static readonly CountValue Unknown = new(-1, 0);
+        public bool Known => Base >= 0;
+    }
+
+    /// <summary>
+    /// Whether an address is an entry of a stack of active exceptions, and which (by the count it is indexed with;
+    /// unknown where the count is not one value on every way).
+    /// </summary>
+    private bool ActiveEntry(Node address, out int array, out CountValue entry)
+    {
+        array = 0;
+        entry = CountValue.Unknown;
+        if (!IndexedFrameSlot(address, out int at, out Node? index)) return false;
+        if (_activeExceptionArrays.Contains(at)) array = at;
+        else if (_activeExceptionArrays.Contains(at + 8)) array = at + 8;
+        else return false;
+        int slot = CounterSlot(index);
+        if (slot != int.MinValue) _counterOfArray.TryAdd(array, slot);
+        Dictionary<Node, CountValue>? facts = CountFacts(slot, array);
+        if (facts != null && CountOf(index, facts, null, 0) is { Known: true } count) entry = count with { Offset = count.Offset + (at - array) / 8 };
+        return true;
+    }
+
+    /// <summary>
+    /// A stack address of the form frame + index * 8 + constant, made of nothing else (so that taking it apart
+    /// looks at no value of the program's): where the constant puts it, and the index.
+    /// </summary>
+    private bool IndexedFrameSlot(Node address, out int at, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out Node? index)
+    {
+        at = 0;
+        index = null;
+        var leaves = new Stack<Node>();
+        leaves.Push(address);
+        int budget = 16;
+        while (leaves.Count > 0 && budget-- > 0)
+        {
+            Node n = leaves.Pop();
+            if (n.IsConst || n.Op == Op.Param) continue;
+            if (n.Op == Op.Add) { leaves.Push(n.In[0]); leaves.Push(n.In[1]); continue; }
+            if (n.Op == Op.Sub && n.In[1].IsConst) { leaves.Push(n.In[0]); continue; }
+            if (n.Op is Op.Shl or Op.Mul && n.In[1].IsConst) continue;
+            return false;
+        }
+        if (leaves.Count > 0) return false;
+        AddressParts a = Decompose(address);
+        if (a.BaseSem is not SFrame f || a.Index == null || a.Scale != 8) return false;
+        at = f.Offset + (int)a.Offset;
+        index = a.Index;
+        return true;
+    }
+
+    /// <summary>A stack slot an address names: frame + constant.</summary>
+    private bool FrameSlot(Node address, out int slot)
+    {
+        slot = 0;
+        long k = 0;
+        Node n = address;
+        for (int guard = 0; guard < 8; guard++)
+        {
+            if (n.Op == Op.Add && n.In[1].IsConst) { k += IrBuilder.SImm(n.In[1]); n = n.In[0]; }
+            else if (n.Op == Op.Add && n.In[0].IsConst) { k += IrBuilder.SImm(n.In[0]); n = n.In[1]; }
+            else if (n.Op == Op.Sub && n.In[1].IsConst) { k -= IrBuilder.SImm(n.In[1]); n = n.In[0]; }
+            else break;
+        }
+        if (n.Op != Op.Param || Peek(n) is not SFrame f) return false;
+        slot = f.Offset + (int)k;
+        return true;
+    }
+
+    /// <summary>The stack slot a count is read from (int.MinValue: it is kept in no slot).</summary>
+    private int CounterSlot(Node index)
+    {
+        Node n = index;
+        for (int guard = 0; guard < 12; guard++)
+        {
+            if (n.Op is Op.SExt or Op.ZExt or Op.Trunc || n.Op is Op.Add or Op.Sub && n.In[1].IsConst) n = n.In[0];
+            else if (n.Op == Op.Add && n.In[0].IsConst) n = n.In[1];
+            else break;
+        }
+        return n.Op == Op.Load && FrameSlot(n.In[0], out int slot) ? slot : int.MinValue;
+    }
+
+    private static CountValue? JoinCounts(CountValue? a, CountValue? b) =>
+        a == null ? b : b == null ? a : a.Value.Known && a == b ? a : CountValue.Unknown;
+
+    /// <summary>
+    /// What a node is as a count, given what is known of the slot's reads and of phis. While that is being worked
+    /// out (<paramref name="tracked"/>: the slot's reads), null is "nothing known yet"; afterwards it is unknown.
+    /// </summary>
+    private static CountValue? CountOf(Node n, Dictionary<Node, CountValue> facts, HashSet<Node>? tracked, int depth)
+    {
+        if (depth > 12) return CountValue.Unknown;
+        if (n.IsConst) return new CountValue(0, IrBuilder.SImm(n));
+        static CountValue? Moved(CountValue? v, long by) => v is { Known: true } known ? known with { Offset = known.Offset + by } : v;
+        switch (n.Op)
+        {
+            case Op.Add when n.In[1].IsConst: return Moved(CountOf(n.In[0], facts, tracked, depth + 1), IrBuilder.SImm(n.In[1]));
+            case Op.Add when n.In[0].IsConst: return Moved(CountOf(n.In[1], facts, tracked, depth + 1), IrBuilder.SImm(n.In[0]));
+            case Op.Sub when n.In[1].IsConst: return Moved(CountOf(n.In[0], facts, tracked, depth + 1), -IrBuilder.SImm(n.In[1]));
+            case Op.SExt or Op.Trunc: return CountOf(n.In[0], facts, tracked, depth + 1);
+            case Op.ZExt:
+            {
+                CountValue? v = CountOf(n.In[0], facts, tracked, depth + 1);
+                return v is { Base: 0, Offset: < 0 } ? CountValue.Unknown : v;
+            }
+            case Op.Phi or Op.Load:
+                if (facts.TryGetValue(n, out CountValue known)) return known;
+                return tracked != null && (n.Op == Op.Phi || tracked.Contains(n)) ? null : CountValue.Unknown;
+        }
+        return CountValue.Unknown;
+    }
+
+    private readonly Dictionary<(int Slot, int Array), Dictionary<Node, CountValue>?> _countFacts = [];
+
+    /// <summary>
+    /// The count kept in a stack slot (or in no slot: phis only), followed through the method: what each read of
+    /// the slot and each phi is, where it is one value on every way. A store to the slot sets it; a store over
+    /// part of it makes it unknown; nothing else changes it (it is the method's own and nothing takes its address).
+    /// A catch handler is entered with the count its protected code has everywhere, or one of its own. A call handed
+    /// the stack's address (<paramref name="array"/> up to the count) is one of its operations - push and pop change
+    /// the count by one, top leaves it - or something unknown; what the count is before it is noted for the call.
+    /// </summary>
+    private Dictionary<Node, CountValue>? CountFacts(int slot, int array)
+    {
+        if (_countFacts.TryGetValue((slot, array), out var known)) return known;
+        var exact = new HashSet<Node>();
+        var over = new HashSet<Node>();
+        var operations = new Dictionary<Node, int>(); // call -> change of the count (int.MinValue: unknown)
+        var handlerOf = new Dictionary<Block, int>();
+        var blocks = _cfg.ReversePostOrder;
+        foreach (Block b in blocks)
+        {
+            if (b.Terminator is { Op: Op.Branch } term && Function.IsTryEntry(term.In[0]) && b.Succs.Count == 2) handlerOf[b.Succs[0]] = (int)term.In[0].Aux!;
+            if (slot == int.MinValue) continue;
+            foreach (Node n in b.Nodes)
+            {
+                if (n.Op == Op.Call && n.Aux is CallInfo info && n.In.Any(input => FrameSlot(input, out int handed) && handed >= array && handed <= slot))
+                {
+                    HelperKind kind = info.Indirect || info.Intrinsic != null ? HelperKind.None : _p.Helpers.KindAt(info.Target);
+                    operations[n] = kind switch
+                    {
+                        HelperKind.ExceptionStackPush => 1,
+                        HelperKind.ExceptionStackPop => -1,
+                        HelperKind.ExceptionStackTop => 0,
+                        _ => int.MinValue,
+                    };
+                    continue;
+                }
+                if (n.Op is not (Op.Load or Op.Store) || !FrameSlot(n.In[0], out int at)) continue;
+                int size = n.Op == Op.Load ? n.Type.Bytes() : n.In[1].Type.Bytes();
+                if (at == slot && size >= 4) exact.Add(n);
+                else if (at < slot + 4 && slot < at + size) over.Add(n);
+            }
+        }
+        var facts = new Dictionary<Node, CountValue>();
+        // (Reads of the slot not reached yet: nothing known - see CountOf.)
+        var outs = new Dictionary<Block, CountValue?>();
+        var protectedCounts = new Dictionary<int, CountValue?>();
+        bool changed = true;
+        for (int pass = 0; changed && pass < 40; pass++)
+        {
+            changed = false;
+            var seen = new Dictionary<int, CountValue?>();
+            void Note(Block b, CountValue? count)
+            {
+                for (int s = b.Scope, guard = 0; s >= 0 && guard < 64; guard++, s = _fn.TryRegions[s >> 1].Outer)
+                    if ((s & 1) == 0) seen[s >> 1] = JoinCounts(seen.GetValueOrDefault(s >> 1), count);
+            }
+            void Set(Node n, CountValue? v)
+            {
+                if (v is not { } value) return;
+                if (facts.TryGetValue(n, out CountValue old) && old == value) return;
+                facts[n] = value;
+                changed = true;
+            }
+            foreach (Block b in blocks)
+            {
+                CountValue? count;
+                if (ReferenceEquals(b, _fn.Entry)) count = CountValue.Unknown;
+                else if (handlerOf.TryGetValue(b, out int region))
+                {
+                    CountValue? within = protectedCounts.GetValueOrDefault(region);
+                    count = within is { Known: false } ? new CountValue(b.Id + 1, 0) : within;
+                }
+                else
+                {
+                    count = null;
+                    foreach (Block p in b.Preds) count = JoinCounts(count, outs.GetValueOrDefault(p));
+                }
+                for (int i = 0; i < b.Phis.Count; i++)
+                {
+                    CountValue? v = null;
+                    foreach (Node input in b.Phis[i].In) v = JoinCounts(v, CountOf(input, facts, exact, 0));
+                    Set(b.Phis[i], v);
+                }
+                Note(b, count);
+                foreach (Node n in b.Nodes)
+                {
+                    if (exact.Contains(n))
+                    {
+                        if (n.Op == Op.Load) Set(n, count);
+                        else
+                        {
+                            count = CountOf(n.In[1], facts, exact, 0);
+                            Note(b, count);
+                        }
+                    }
+                    else if (over.Contains(n) && n.Op == Op.Store)
+                    {
+                        count = CountValue.Unknown;
+                        Note(b, count);
+                    }
+                    else if (operations.TryGetValue(n, out int change))
+                    {
+                        Set(n, count);
+                        count = change == int.MinValue ? CountValue.Unknown : count is { Known: true } c ? c with { Offset = c.Offset + change } : count;
+                        Note(b, count);
+                    }
+                }
+                if (!outs.TryGetValue(b, out CountValue? before) || before != count) changed = true;
+                outs[b] = count;
+            }
+            foreach (var (region, v) in seen)
+                if (!protectedCounts.TryGetValue(region, out CountValue? before) || before != v) changed = true;
+            protectedCounts = seen;
+        }
+        // (Reads no way reaches with a known count stay unknown.)
+        Dictionary<Node, CountValue>? result = changed ? null : facts;
+        if (result != null)
+            foreach (Node n in exact)
+                if (n.Op == Op.Load && !result.ContainsKey(n)) result[n] = CountValue.Unknown;
+        _countFacts[(slot, array)] = result;
+        return result;
+    }
+
+    /// <summary>
+    /// Whether a push to the same entry of the same stack other than <paramref name="top"/> may run after it and
+    /// before the read: on some way from it to here that does not pass it again. (A push whose entry is not known
+    /// may be one.)
+    /// </summary>
+    private bool OtherPushBetween(ActivePush top, CountValue entry)
+    {
+        foreach (Block b in _cfg.ReversePostOrder)
+            foreach (Node n in b.Nodes)
+            {
+                if (ReferenceEquals(n, top.Site)) continue;
+                CountValue pushedAt;
+                if (n.Op == Op.Store && n.In[1].Type.Bytes() == 8)
+                {
+                    if (!ActiveEntry(n.In[0], out int at, out pushedAt) || at != top.Array) continue;
+                }
+                else if (n.Op == Op.Call && n.Aux is CallInfo { Indirect: false, Intrinsic: null } info && _p.Helpers.KindAt(info.Target) == HelperKind.ExceptionStackPush &&
+                         IntAt(n, 0) is { } stack && FrameSlot(stack, out int stackAt) && stackAt == top.Array)
+                    pushedAt = CalledEntry(n, top.Array, 0);
+                else continue;
+                if (pushedAt.Known && pushedAt != entry) continue;
+                if (ReferenceEquals(b, _block)) return true;
+                // Forward from it, not through the chosen push's block: does the way reach the read?
+                var seen = new HashSet<Block> { b };
+                var work = new Stack<Block>(b.Succs);
+                while (work.Count > 0)
+                {
+                    Block next = work.Pop();
+                    if (ReferenceEquals(next, _block)) return true;
+                    if (ReferenceEquals(next, top.Block) || !seen.Add(next)) continue;
+                    foreach (Block s in next.Succs) work.Push(s);
+                }
+            }
+        return false;
+    }
+
     private static readonly bool NoTestedFields = Environment.GetEnvironmentVariable("REWIND_NO_TESTED_FIELDS") != null;
 
     /// <summary>
@@ -3139,7 +3484,10 @@ public sealed partial class HirBuilder
         if (!NoActiveExceptions && size == 8 && ActiveExceptionSlot(n.In[0], push: true) && Eval(valueNode) is SVal { Expr: HLocal { Variable: var pushed } } &&
             _h.TryRegions.Values.Any(r => ReferenceEquals(r.Exception, pushed)))
         {
-            _activeExceptionArrays.Add(_lastActiveArray);
+            int array = _lastActiveArray;
+            _activeExceptionArrays.Add(array);
+            ActiveEntry(n.In[0], out _, out CountValue pushedAt);
+            _activePushes.Add(new ActivePush(_block, n, pushed, array, pushedAt));
             return;
         }
         // A class written to stack memory is the header of a value boxed in place. Where that memory is a typed

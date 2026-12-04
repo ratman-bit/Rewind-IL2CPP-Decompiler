@@ -3029,6 +3029,30 @@ public sealed partial class HirBuilder
 
         switch (helper.Kind)
         {
+            // The operations of IL2CPP's stack of active exceptions, called rather than pasted (see
+            // ActiveExceptionRead): bookkeeping, and its top the exception pushed last.
+            case HelperKind.ExceptionStackPop when !NoActiveExceptions && a0 != null && FrameSlot(a0, out int poppedFrom):
+            {
+                // (What it gives back is the entry it took off, the top: the exception a "throw;" rethrows.)
+                if (result == null) return;
+                CountValue entry = _activeExceptionArrays.Contains(poppedFrom) ? CalledEntry(call, poppedFrom, -1) : CountValue.Unknown;
+                if (ActiveTop(poppedFrom, entry, entry.Known) is not SVal { Expr: var popped }) break;
+                FinishCall(call, popped, ReturnKind.Integer, popped.Type ?? _object, tail);
+                return;
+            }
+            case HelperKind.ExceptionStackPush when !NoActiveExceptions && a0 != null && a1 != null && FrameSlot(a0, out int stackAt) &&
+                                                    Eval(a1) is SVal { Expr: HLocal { Variable: var pushed } } &&
+                                                    _h.TryRegions.Values.Any(r => ReferenceEquals(r.Exception, pushed)):
+                _activeExceptionArrays.Add(stackAt);
+                _activePushes.Add(new ActivePush(_block, call, pushed, stackAt, CalledEntry(call, stackAt, 0)));
+                return;
+            case HelperKind.ExceptionStackTop when !NoActiveExceptions && a0 != null && FrameSlot(a0, out int topOf) && _activeExceptionArrays.Contains(topOf):
+            {
+                CountValue entry = CalledEntry(call, topOf, -1);
+                if (ActiveTop(topOf, entry, entry.Known) is not SVal { Expr: var caught }) break;
+                FinishCall(call, caught, ReturnKind.Integer, caught.Type ?? _object, tail);
+                return;
+            }
             case HelperKind.MathFunction:
             {
                 var operands = new HExpr[helper.FloatArgs];

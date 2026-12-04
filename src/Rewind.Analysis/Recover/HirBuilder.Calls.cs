@@ -1717,6 +1717,7 @@ public sealed partial class HirBuilder
     {
         if (address == 0 || NoInvokerShapes) return null;
         if (InvokerShapes.TryGetValue(address, out HelperInfo? known)) return known;
+        if (!_fn.Regs.SharedPositions) return InvokerShapes.GetOrAdd(address, NoArmInvokers ? null : ArmInvokerShape(address));
         HelperInfo? found = null;
         X64Cfg cfg = X64Cfg.Build(_p.Context, address);
         int count = 0;
@@ -1806,6 +1807,97 @@ public sealed partial class HirBuilder
             }
         }
         return InvokerShapes.GetOrAdd(address, found);
+    }
+
+    private static readonly bool NoArmInvokers = Environment.GetEnvironmentVariable("REWIND_NO_ARM_INVOKERS") != null;
+
+    /// <summary>
+    /// The same on AArch64, told from the function's normalized code: an interface invoker (x0 the slot, x1 the
+    /// interface's class, x2 the object) asks the runtime's slow path for the interface's entry with exactly those
+    /// - and calls nothing else - and jumps through what an entry holds with the object first; a virtual invoker
+    /// (x0 the slot, x1 the object) jumps through the entry of the object's class table at the slot, with the
+    /// object first, and calls nothing else.
+    /// </summary>
+    private HelperInfo? ArmInvokerShape(ulong address)
+    {
+        if (_p.Code.Get(address) is not { Instructions: >= 4 and <= 96 }) return null;
+        Function f;
+        try
+        {
+            f = _p.NewLifter().Lift(address);
+            new Normalizer(_p).Run(f);
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+        RegisterModel regs = f.Regs;
+        Node? Arg(int k) => f.Params.TryGetValue(regs.IntArgs[k], out Node? n) ? n : null;
+        Node? slot = Arg(0), second = Arg(1), third = Arg(2);
+        if (slot == null || second == null) return null;
+        static Node? IntInput(Node call, CallInfo info, int register)
+        {
+            for (int i = 0; i < info.Slots.Count && i < call.In.Length; i++)
+                if (info.Slots[i].Kind == ArgSlotKind.IntReg && info.Slots[i].Index == register)
+                    return call.In[i];
+            return null;
+        }
+        // (What a value is made of: the argument it was taken from, cut or widened.)
+        static Node Bare(Node n)
+        {
+            for (int guard = 0; guard < 8 && n.Op is Op.ZExt or Op.SExt or Op.Trunc or Op.And; guard++) n = n.In[0];
+            return n;
+        }
+        bool slowPath = false, throughTable = false, viaInterface = false, viaClass = false;
+        foreach (Block b in f.Blocks)
+            foreach (Node n in b.Nodes)
+            {
+                if (n.Dead || n.Op is not (Op.Call or Op.TailCall) || n.Aux is not CallInfo info) continue;
+                if (!info.Indirect)
+                {
+                    if (info.Intrinsic == null && _p.Resolve(info.Target).Helper?.Kind == HelperKind.InterfaceInvokeDataSlow && third != null &&
+                        ReferenceEquals(IntInput(n, info, 0), third) && ReferenceEquals(IntInput(n, info, 1), second) &&
+                        IntInput(n, info, 2) is { } asked && ReferenceEquals(Bare(asked), slot))
+                    {
+                        slowPath = true;
+                        continue;
+                    }
+                    return null;
+                }
+                // Through the table, with the object first.
+                Node? receiver = IntInput(n, info, 0);
+                if (n.In.Length == 0 || n.In[0] is not { Op: Op.Load } code) return null;
+                if (third != null && ReferenceEquals(receiver, third)) viaInterface = true;
+                else if (ReferenceEquals(receiver, second) && ClassTableEntry(code.In[0], second, slot)) viaClass = true;
+                else return null;
+                throughTable = true;
+            }
+        if (!throughTable) return null;
+        if (viaInterface && !viaClass && slowPath) return new HelperInfo(HelperKind.InterfaceInvoker, 0, false, true, "InterfaceInvoker (known by its code)");
+        if (viaClass && !viaInterface && !slowPath) return new HelperInfo(HelperKind.VirtualInvoker, 0, false, true, "VirtualInvoker (known by its code)");
+        return null;
+
+        // "class of the object + the table + slot * entry size": the address of the entry at the slot.
+        bool ClassTableEntry(Node address, Node obj, Node slotArg)
+        {
+            bool klass = false, table = false, index = false;
+            var pending = new Stack<Node>();
+            pending.Push(address);
+            for (int guard = 0; pending.Count != 0 && guard < 16; guard++)
+            {
+                Node t = pending.Pop();
+                if (t.Op == Op.Add && t.In.Length == 2)
+                {
+                    pending.Push(t.In[0]);
+                    pending.Push(t.In[1]);
+                }
+                else if (t.IsConst && IrBuilder.SImm(t) == _p.Klass.VTable) table = true;
+                else if (t.Op == Op.Load && ReferenceEquals(t.In[0], obj)) klass = true;
+                else if (t.Op is Op.Shl or Op.Mul && t.In.Length == 2 && t.In[1].IsConst && ReferenceEquals(Bare(t.In[0]), slotArg)) index = true;
+                else return false;
+            }
+            return klass && table && index;
+        }
     }
 
     private readonly Dictionary<ulong, long?> _constantFunctions = [];

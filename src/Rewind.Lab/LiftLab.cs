@@ -360,6 +360,28 @@ internal static class LiftLab
         foreach (var (address, info) in program.Helpers.ByAddress) symbols[address] = [info.Kind.ToString()];
         var pipeline = new Rewind.Analysis.Recover.MethodPipeline(program);
         int shown = 0;
+        // ("@file": the addresses of methods, one "0x..." at the start of each line - each listed method at that address.)
+        if (filter.StartsWith('@'))
+        {
+            foreach (string line in File.ReadLines(filter[1..]))
+            {
+                string first = line.Split('\t', ' ')[0].Trim();
+                if (!first.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) continue;
+                ulong at = Convert.ToUInt64(first[2..], 16);
+                if (!model.MethodsByAddress.TryGetValue(at, out List<MethodDef>? ms)) continue;
+                try
+                {
+                    Rewind.Analysis.Recover.LiftedMethod one = pipeline.Lift(ms[0]);
+                    Console.WriteLine($"=== {ms[0].FullName}  (frame objects {one.Frame.Count}: {string.Join(", ", one.Frame)})");
+                    Console.WriteLine(one.Function.Dump(n => Annotate(n, model, symbols)));
+                }
+                catch (Exception e)
+                {
+                    Console.WriteLine($"=== {ms[0].FullName}: {e.GetType().Name}");
+                }
+            }
+            return 0;
+        }
         foreach (MethodDef method in model.Methods)
         {
             if (!method.FullName.Contains(filter, StringComparison.Ordinal)) continue;

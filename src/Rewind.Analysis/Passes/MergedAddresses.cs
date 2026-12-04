@@ -23,6 +23,8 @@ public static class MergedAddresses
 {
     private static readonly bool Disabled = Environment.GetEnvironmentVariable("REWIND_NO_MERGED_ADDRESSES") != null;
     private static readonly bool NoChosenAddresses = Environment.GetEnvironmentVariable("REWIND_NO_CHOSEN_ADDRESSES") != null;
+    private static readonly bool NoOtherAddresses = Environment.GetEnvironmentVariable("REWIND_NO_OTHER_ADDRESSES") != null;
+    private static readonly bool NoSplitEdges = Environment.GetEnvironmentVariable("REWIND_NO_SPLIT_EDGES") != null;
 
     /// <param name="byValueExtent">
     /// For an address handed as input <c>index</c> of a call: the size of the struct the call takes by value
@@ -49,7 +51,7 @@ public static class MergedAddresses
         bool any = false;
         foreach (Block b in fn.Blocks)
             foreach (Node phi in b.Phis)
-                if (!phi.Dead && phi.Type == VT.I64 && phi.In.Length >= 2 && phi.In.All(i => Stack(i) is not null))
+                if (!phi.Dead && phi.Type == VT.I64 && phi.In.Length >= 2 && phi.In.Any(i => Stack(i) is not null))
                 {
                     any = true;
                     break;
@@ -91,9 +93,9 @@ public static class MergedAddresses
             return n;
         }
 
-        bool changed = false;
+        bool changed = false, added = false;
         if (any)
-            foreach (Block m in fn.Blocks)
+            foreach (Block m in fn.Blocks.ToList())
                 foreach (Node phi in m.Phis.ToList())
                     if (MergeOf(m, phi))
                         changed = true;
@@ -102,20 +104,41 @@ public static class MergedAddresses
                 foreach (Node choice in b.Nodes.ToList())
                     if (!choice.Dead && choice.Op == Op.Select && choice.Type == VT.I64 && ChoiceOf(b, choice))
                         changed = true;
+        if (added)
+            for (int i = 0; i < fn.Blocks.Count; i++)
+                fn.Blocks[i].Id = i;
         return changed;
 
         bool MergeOf(Block m, Node phi)
         {
             if (phi.Dead || phi.Type != VT.I64 || phi.In.Length != m.Preds.Count || phi.In.Length < 2) return false;
-            var offsets = new int[phi.In.Length];
+            // (A stack address on one way at least; on the others any address - a static field's, say: what is
+            // read through it is read on that way alone, as it was.)
+            var offsets = new int?[phi.In.Length];
+            for (int i = 0; i < phi.In.Length; i++) offsets[i] = Stack(phi.In[i]);
+            if (offsets.All(o => o == null) || (offsets.All(o => o != null) && offsets.All(o => o == offsets[0])) ||
+                (!NoOtherAddresses ? false : offsets.Any(o => o == null)) || phi.In.Any(i => ReferenceEquals(i, phi)))
+                return false;
+            // (An address read back from the stack - the local's own address, parked there across a try statement -
+            // is told apart from others where the paths meet: the merge is that one address.)
+            // (Nor is a way on which the register holds nothing, or a merge of its own - of the same address, often,
+            // across a loop or a try statement: the merge is the address of the others.)
             for (int i = 0; i < phi.In.Length; i++)
-                if (Stack(phi.In[i]) is int at) offsets[i] = at;
-                else return false;
-            if (offsets.All(o => o == offsets[0])) return false;
-            // Each way in goes nowhere else: its end is where the block begins.
-            foreach (Block p in m.Preds)
-                if (ReferenceEquals(p, m) || p.Succs.Count != 1 || p.Scope != m.Scope || p.Terminator is { Op: not Op.Jump })
+                if (offsets[i] == null && (phi.In[i].Op is Op.Undef or Op.Phi || (phi.In[i].Op == Op.Load && Stack(phi.In[i].In[0]) is not null)))
                     return false;
+            // Each way in goes nowhere else, its end being where the block begins - or it is a branch, and the edge
+            // gets a block of its own.
+            var split = new bool[m.Preds.Count];
+            for (int i = 0; i < m.Preds.Count; i++)
+            {
+                Block p = m.Preds[i];
+                if (ReferenceEquals(p, m) || p.Scope != m.Scope) return false;
+                if (p.Succs.Count == 1 && p.Terminator is null or { Op: Op.Jump }) continue;
+                if (NoSplitEdges || p.Terminator is not { Op: Op.Branch } branch || Function.IsTryEntry(branch.In[0]) ||
+                    p.Succs.Count(s => ReferenceEquals(s, m)) != 1 || m.Preds.Count(q => ReferenceEquals(q, p)) != 1)
+                    return false;
+                split[i] = true;
+            }
 
             var loads = new List<(Node Load, long Offset)>();
             var copies = new List<(Node Call, int Input, int Bytes)>();
@@ -144,6 +167,14 @@ public static class MergedAddresses
                 else return false;
             }
             if (loads.Count + copies.Count + byValue.Count == 0) return false;
+            if (Environment.GetEnvironmentVariable("REWIND_MERGED_TRACE") != null) Console.Error.WriteLine($"  [merged] {phi} in {m}: " + string.Join(", ", phi.In.Select((x, i) => $"{x}:{x.Op}" + (offsets[i] is int o ? $"@{o}" : ""))) + $" loads {loads.Count} copies {copies.Count} byvalue {byValue.Count}");
+            // The address on way i, offset bytes on, made at its end.
+            Node At(Block p, int i, long offset)
+            {
+                if (offsets[i] is int at) return AtEnd(p, Address(at + (int)offset));
+                if (offset == 0) return phi.In[i];
+                return AtEnd(p, fn.NewNode(Op.Add, VT.I64, null, phi.In[i], b0.Const(VT.I64, offset)));
+            }
 
             // Nothing is written before the reads: what they see is what each way in left.
             var reads = new HashSet<Node>(loads.Select(l => l.Load).Concat(copies.Select(c => c.Call)).Concat(byValue.Select(c => c.Call)));
@@ -170,13 +201,28 @@ public static class MergedAddresses
             }
 
             for (int i = 0; i < m.Preds.Count; i++)
+                if (split[i])
+                {
+                    Block p = m.Preds[i];
+                    var edge = new Block { Id = fn.Blocks.Count, Start = m.Start, End = m.Start, Scope = m.Scope };
+                    Node jump = fn.NewNode(Op.Jump, VT.None, edge);
+                    jump.Addr = p.Terminator!.Addr;
+                    edge.Nodes.Add(jump);
+                    edge.Preds.Add(p);
+                    edge.Succs.Add(m);
+                    p.Succs[p.Succs.IndexOf(m)] = edge;
+                    m.Preds[i] = edge;
+                    fn.Blocks.Add(edge);
+                    added = true;
+                }
+            for (int i = 0; i < m.Preds.Count; i++)
             {
                 Block p = m.Preds[i];
                 foreach (var (call, _, _) in copies)
                 {
                     BlockOp op = BlockCopies.Of(call, helpers)!.Value;
                     var inputs = (Node[])call.In.Clone();
-                    inputs[op.OperandInput] = AtEnd(p, Address(offsets[i]));
+                    inputs[op.OperandInput] = At(p, i, 0);
                     if (Stack(op.Destination) is int to && ReferenceEquals(op.Destination.Block, m)) inputs[op.DestinationInput] = AtEnd(p, Address(to));
                     Node copy = fn.NewNode(Op.Call, call.Type, p, inputs);
                     copy.Addr = call.Addr;
@@ -196,7 +242,7 @@ public static class MergedAddresses
                 for (int i = 0; i < m.Preds.Count; i++)
                 {
                     Block p = m.Preds[i];
-                    Node address = AtEnd(p, Address(offsets[i] + (int)offset));
+                    Node address = At(p, i, offset);
                     Node read = fn.NewNode(Op.Load, load.Type, p, address);
                     read.Addr = load.Addr;
                     read.Aux = load.Aux;
@@ -218,7 +264,7 @@ public static class MergedAddresses
                 {
                     Block p = m.Preds[i];
                     Node to = AtEnd(p, Address(slot));
-                    Node from = AtEnd(p, Address(offsets[i]));
+                    Node from = At(p, i, 0);
                     Node copy = fn.NewNode(Op.Call, VT.None, p, to, from, b0.Const(VT.I64, size));
                     copy.Addr = call.Addr;
                     copy.Aux = new CallInfo { Intrinsic = BlockCopies.Copy };

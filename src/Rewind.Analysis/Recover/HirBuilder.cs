@@ -1839,7 +1839,11 @@ public sealed partial class HirBuilder
             // nothing about what this edge gives.
             TypeSig? incoming = CheckedClassOnEdge(input, from, to) ?? value.Type;
             if (value is not HConst && incoming != null && IsReference(incoming) && !Open(incoming))
+            {
                 _phiJoins[phi] = _phiJoins.TryGetValue(phi, out TypeSig? soFar) ? JoinTypes(soFar, incoming) : incoming;
+                if (!_phiIncoming.TryGetValue(phi, out var all)) _phiIncoming[phi] = all = [];
+                all.Add((input, incoming));
+            }
             if (value is not HConst && incoming != null && IsReference(incoming) && IsReference(variable.Type) && !Open(incoming) &&
                 !Open(variable.Type) && !IsAssignable(incoming, variable.Type))
             {
@@ -1888,6 +1892,60 @@ public sealed partial class HirBuilder
         {
             if (!_phiVar.TryGetValue(phi, out HVar? variable) || !IsReference(variable.Type) || Open(variable.Type)) continue;
             if (ReferenceEquals(joined, variable.Type) || joined.Key == variable.Type.Key || !IsAssignable(joined, variable.Type)) continue;
+            PhiTypes[phi] = joined;
+            PhiTypesRefined = true;
+        }
+        if (!NoPhiWebJoins) RefinePhiWebs();
+    }
+
+    private static readonly bool NoPhiWebJoins = Environment.GetEnvironmentVariable("REWIND_NO_PHI_WEB_JOINS") != null;
+    /// <summary>Of each merged reference: what each way in gave it, and the type that was.</summary>
+    private readonly Dictionary<Node, List<(Node Input, TypeSig Type)>> _phiIncoming = [];
+
+    /// <summary>
+    /// Merged references given each other around a loop ("m0 = m2" one way, "m2 = m0" the other) hold what their
+    /// other ways in give and nothing else: typed wider once, each kept the other wide. Such a web takes the common
+    /// type of what comes into it from outside.
+    /// </summary>
+    private void RefinePhiWebs()
+    {
+        var web = new Dictionary<Node, Node>();
+        Node Find(Node n)
+        {
+            while (web.TryGetValue(n, out Node? up) && !ReferenceEquals(up, n)) n = up;
+            return n;
+        }
+        foreach (var (phi, given) in _phiIncoming)
+        {
+            web.TryAdd(phi, phi);
+            foreach (var (input, _) in given)
+                if (input.Op == Op.Phi && _phiIncoming.ContainsKey(input))
+                {
+                    web.TryAdd(input, input);
+                    Node a = Find(phi), b = Find(input);
+                    if (!ReferenceEquals(a, b)) web[a] = b;
+                }
+        }
+        var joins = new Dictionary<Node, TypeSig?>();
+        var outside = new Dictionary<Node, bool>();
+        foreach (var (phi, given) in _phiIncoming)
+        {
+            Node root = Find(phi);
+            foreach (var (input, type) in given)
+            {
+                if (input.Op == Op.Phi && _phiIncoming.ContainsKey(input) && ReferenceEquals(Find(input), root)) continue;
+                outside[root] = true;
+                joins[root] = joins.TryGetValue(root, out TypeSig? soFar) ? (soFar == null ? null : JoinTypes(soFar, type)) : type;
+            }
+        }
+        foreach (Node phi in _phiIncoming.Keys)
+        {
+            Node root = Find(phi);
+            if (!outside.ContainsKey(root) || joins[root] is not { } joined) continue;
+            if (!_phiVar.TryGetValue(phi, out HVar? variable) || !IsReference(variable.Type) || Open(variable.Type) || Open(joined)) continue;
+            if (joined.Key == variable.Type.Key || !IsAssignable(joined, variable.Type)) continue;
+            // (Every way in of the web, from its other members too, must fit: a member given a value of another
+            // type from outside the web widened the join already.)
             PhiTypes[phi] = joined;
             PhiTypesRefined = true;
         }

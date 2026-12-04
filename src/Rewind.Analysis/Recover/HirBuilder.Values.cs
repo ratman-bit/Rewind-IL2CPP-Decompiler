@@ -362,7 +362,7 @@ public sealed partial class HirBuilder
         {
             Sem masked = Eval(n.In[0]);
             List<Part>? fields = PartsOf(masked) ??
-                (masked is SVal { Expr: var whole } && IsStructType(whole.Type) && _p.Layouts.SizeOf(whole.Type!).Size <= n.Type.Bytes() ? TiledFields(whole) : null);
+                (masked is SVal { Expr: var whole } && IsStructType(whole.Type) && _p.Layouts.SizeOf(whole.Type!).Size <= n.Type.Bytes() ? TiledFields(whole, n.In[1].UImm) : null);
             if (fields != null && MaskedParts(fields, n.In[1].UImm, n.Type.Bytes()) is { } kept)
                 return kept.Count == 0 ? new SVal(new HConst(n.Type == VT.I64 ? 0L : 0, n.Type == VT.I64 ? _long : _int)) : new SParts(kept, n.Type.Bytes());
         }
@@ -518,6 +518,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoWholeStructTruncation = Environment.GetEnvironmentVariable("REWIND_NO_WHOLE_STRUCT_TRUNCATION") != null;
+    private static readonly bool NoMaskedPadding = Environment.GetEnvironmentVariable("REWIND_NO_MASKED_PADDING") != null;
     private static readonly bool NoMaskedParts = Environment.GetEnvironmentVariable("REWIND_NO_MASKED_PARTS") != null;
     private static readonly bool NoTiledStructNumbers = Environment.GetEnvironmentVariable("REWIND_NO_TILED_STRUCT_NUMBERS") != null;
     private static readonly bool NoStructNumbers = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_NUMBERS") != null;
@@ -531,12 +532,22 @@ public sealed partial class HirBuilder
     /// side; null otherwise. A value that does something (a call returning the struct) is kept in a variable first,
     /// where it is computed: each field is read from that, the call made once.
     /// </summary>
-    private List<Part>? TiledFields(HExpr e)
+    private List<Part>? TiledFields(HExpr e, ulong? mask = null)
     {
         if (NoTiledStructNumbers || !IsStructType(e.Type) || _p.Layouts.SizeOf(e.Type!) is not { Known: true, Size: > 0 and <= 8 } whole) return null;
-        if (StructLeaves(e, e.Type!, 0, whole.Size) is not { Count: > 0 } tiles || tiles.Sum(l => l.Size) != whole.Size ||
+        if (StructLeaves(e, e.Type!, 0, whole.Size) is not { Count: > 0 } tiles ||
             !tiles.All(l => l.Value.Type is PrimitiveSig { IsValueType: true } || l.Value.Type?.Definition is { IsEnum: true }))
             return null;
+        // (Gaps between the fields hold nothing of the program's: allowed only where a mask then clears every one of
+        // their bits - "(n & 0xFF) == 0" of a Nullable<int>, which is its HasValue.)
+        if (tiles.Sum(l => l.Size) != whole.Size)
+        {
+            if (mask is not ulong kept || NoMaskedPadding) return null;
+            ulong covered = 0;
+            foreach (Part l in tiles) covered |= (l.Size >= 8 ? ulong.MaxValue : (1UL << (l.Size * 8)) - 1) << (l.Offset * 8);
+            ulong size = whole.Size >= 8 ? ulong.MaxValue : (1UL << (whole.Size * 8)) - 1;
+            if ((kept & size & ~covered) != 0) return null;
+        }
         if (IsPure(e)) return tiles;
         if (e is not (HCall or HNewObject)) return null;
         HVar held = Temp(e.Type!, VT.I64);

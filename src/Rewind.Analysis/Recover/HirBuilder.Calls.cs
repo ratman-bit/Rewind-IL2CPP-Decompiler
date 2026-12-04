@@ -109,6 +109,7 @@ public sealed partial class HirBuilder
     }
 
     private static readonly bool NoUnreadMetadataNumbers = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_METADATA_NUMBERS") != null;
+    private static readonly bool NoUnreadStructReceivers = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_STRUCT_RECEIVERS") != null;
     private static readonly bool NoVoidReturnReads = Environment.GetEnvironmentVariable("REWIND_NO_VOID_RETURN_READS") != null;
     private static readonly bool NoUnreadIndirect = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_INDIRECT") != null;
     private static readonly bool NoUnreadMisfits = Environment.GetEnvironmentVariable("REWIND_NO_UNREAD_MISFITS") != null;
@@ -1936,6 +1937,14 @@ public sealed partial class HirBuilder
                     if (p.Type!.Definition is { IsValueType: true })
                     {
                         thisExpr = LocationOf(node, p.Type);
+                        // A struct method whose code never reads its object: the compiler did not set where the struct
+                        // is (the register keeps what it held). Any struct of the type will do - a default one.
+                        if (thisExpr == null && !NoUnreadStructReceivers && p.Type is { } structType && !Open(structType) && ObjectUnread(call, position))
+                        {
+                            HVar unread = _h.NewLocal(structType, "t");
+                            Emit(new HAssign(new HLocal(unread) { Type = structType }, new HTypeExpr(HTypeOp.Default, structType, null) { Type = structType }), call.Addr);
+                            thisExpr = new HLocal(unread) { Type = structType };
+                        }
                         if (thisExpr == null)
                         {
                             Problem($"struct receiver location not recovered on {method.DeclaringType.Name}.{method.Name}");

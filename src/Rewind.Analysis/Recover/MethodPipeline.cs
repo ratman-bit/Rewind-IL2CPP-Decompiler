@@ -459,7 +459,14 @@ public sealed class MethodPipeline
         DeadCode.Run(fn);
         // Reads through a merge of stack addresses, made on each way in instead: the slots are no longer reached
         // through a value, and more can be promoted.
-        if (MergedAddresses.Run(fn, _program.Helpers, ByValueExtent))
+        // (The method's object, in the register it arrives in: a field of it can always be read.)
+        Node? self = null;
+        if (abi.This is { } thisParam && !fn.Regs.IsStackPosition(thisParam.Position))
+        {
+            int register = fn.Regs.SharedPositions ? thisParam.Position : fn.Regs.IntRegisterOf(thisParam.Position);
+            if (register >= 0 && register < fn.Regs.IntArgs.Length && fn.Params.TryGetValue(fn.Regs.IntArgs[register], out Node? arrived)) self = arrived;
+        }
+        if (MergedAddresses.Run(fn, _program.Helpers, ByValueExtent, self))
         {
             DeadCode.Run(fn);
             CheckShape(fn, "merged addresses");

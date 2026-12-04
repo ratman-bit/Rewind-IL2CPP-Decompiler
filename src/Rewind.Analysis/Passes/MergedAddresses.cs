@@ -25,12 +25,14 @@ public static class MergedAddresses
     private static readonly bool NoChosenAddresses = Environment.GetEnvironmentVariable("REWIND_NO_CHOSEN_ADDRESSES") != null;
     private static readonly bool NoOtherAddresses = Environment.GetEnvironmentVariable("REWIND_NO_OTHER_ADDRESSES") != null;
     private static readonly bool NoSplitEdges = Environment.GetEnvironmentVariable("REWIND_NO_SPLIT_EDGES") != null;
+    private static readonly bool NoSelfChoices = Environment.GetEnvironmentVariable("REWIND_NO_SELF_CHOICES") != null;
 
     /// <param name="byValueExtent">
     /// For an address handed as input <c>index</c> of a call: the size of the struct the call takes by value
     /// through it (a copy that is the callee's own), or -1 when the call may do anything else with it.
     /// </param>
-    public static bool Run(Function fn, RuntimeHelpers helpers, Func<Node, int, int>? byValueExtent = null)
+    /// <param name="self">The method's object ("this"), where it has one: a field of it can always be read.</param>
+    public static bool Run(Function fn, RuntimeHelpers helpers, Func<Node, int, int>? byValueExtent = null, Node? self = null)
     {
         if (Disabled || !fn.Params.TryGetValue(fn.Regs.StackPointer, out Node? sp0)) return false;
 
@@ -60,7 +62,7 @@ public static class MergedAddresses
         if (!NoChosenAddresses)
             foreach (Block b in fn.Blocks)
                 foreach (Node n in b.Nodes)
-                    if (!n.Dead && n.Op == Op.Select && n.Type == VT.I64 && Stack(n.In[1]) is not null && Stack(n.In[2]) is not null)
+                    if (!n.Dead && n.Op == Op.Select && n.Type == VT.I64 && (Stack(n.In[1]) is not null || Stack(n.In[2]) is not null))
                     {
                         anyChoice = true;
                         break;
@@ -276,9 +278,28 @@ public static class MergedAddresses
             return true;
         }
 
+        // A field of the method's object: its offset in the object.
+        long? OfSelf(Node n)
+        {
+            if (self == null || NoSelfChoices) return null;
+            if (ReferenceEquals(n, self)) return 0;
+            if (n.Op == Op.Add && n.In.Length == 2 && ReferenceEquals(n.In[0], self) && n.In[1].IsConst && IrBuilder.SImm(n.In[1]) is >= 0 and < 0x100000 and var k) return k;
+            return null;
+        }
+
         bool ChoiceOf(Block b, Node choice)
         {
-            if (Stack(choice.In[1]) is not int whenTrue || Stack(choice.In[2]) is not int whenFalse || whenTrue == whenFalse) return false;
+            int? stackTrue = Stack(choice.In[1]), stackFalse = Stack(choice.In[2]);
+            // (A stack slot on one way and a field of the method's object on the other: both can be read, and the
+            // read through the choice is the choice of the two; writes stay with two stack slots.)
+            long? selfTrue = stackTrue == null ? OfSelf(choice.In[1]) : null, selfFalse = stackFalse == null ? OfSelf(choice.In[2]) : null;
+            if ((stackTrue == null && selfTrue == null) || (stackFalse == null && selfFalse == null) || (stackTrue == null && stackFalse == null)) return false;
+            bool mixed = stackTrue == null || stackFalse == null;
+            int whenTrue = stackTrue ?? 0, whenFalse = stackFalse ?? 0;
+            if (!mixed && whenTrue == whenFalse) return false;
+            Node Side(bool first, long offset, Block at, Node access) =>
+                (first ? stackTrue : stackFalse) is int slot ? Place(Address(slot + (int)offset), at, access)
+                : Place(fn.NewNode(Op.Add, VT.I64, null, self!, b0.Const(VT.I64, (first ? selfTrue : selfFalse)!.Value + offset)), at, access);
             Node test = choice.In[0];
             var uses = new List<(Node Access, long Offset)>();
             foreach (Node u in Live(users, choice))
@@ -293,17 +314,18 @@ public static class MergedAddresses
                 else return false;
             }
             if (uses.Count == 0) return false;
+            if (mixed && uses.Any(u => u.Access.Op != Op.Load)) return false;
             // (Two slots apart: what is written to one leaves the other as it was.)
             foreach (var (access, _) in uses)
-                if (Math.Abs((long)whenTrue - whenFalse) < (access.Op == Op.Load ? access.Type : access.In[1].Type).Bytes())
+                if (!mixed && Math.Abs((long)whenTrue - whenFalse) < (access.Op == Op.Load ? access.Type : access.In[1].Type).Bytes())
                     return false;
             foreach (var (access, offset) in uses)
             {
                 Block at = access.Block!;
                 VT type = access.Op == Op.Load ? access.Type : access.In[1].Type;
                 if (type is VT.None or VT.Flags or VT.I1) return false;
-                Node a = Place(Address(whenTrue + (int)offset), at, access);
-                Node c = Place(Address(whenFalse + (int)offset), at, access);
+                Node a = Side(true, offset, at, access);
+                Node c = Side(false, offset, at, access);
                 Node ra = Place(Read(a, type, access), at, access);
                 Node rc = Place(Read(c, type, access), at, access);
                 if (access.Op == Op.Load)

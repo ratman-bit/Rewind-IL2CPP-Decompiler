@@ -65,6 +65,22 @@ public sealed class BodyEmitter
         }
     }
 
+    /// <summary>
+    /// Gives an assembly the markers' class even where none of its code needed it (one with no recovered bodies):
+    /// the source of every assembly then has its __Rewind.cs, as tools that build a project from it expect.
+    /// </summary>
+    public void EnsureMarkers(ModuleDefinition module)
+    {
+        try
+        {
+            MarkersFor(module);
+        }
+        catch (CannotEmit)
+        {
+            // (A class library without what the markers need: no assembly gets them.)
+        }
+    }
+
     // ---- marker methods ----------------------------------------------------------------------------------------
 
     private static readonly bool NoGapHandler = Environment.GetEnvironmentVariable("REWIND_NO_GAP_HANDLER") != null;

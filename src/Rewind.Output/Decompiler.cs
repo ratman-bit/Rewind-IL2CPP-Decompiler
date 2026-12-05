@@ -163,6 +163,10 @@ public static class Decompiler
                         report.AppendLine($"failed\t{method.FullName}\t{e.GetType().Name}: {e.Message}");
                     }
                 });
+            if (Environment.GetEnvironmentVariable("REWIND_NO_MARKERS_EVERYWHERE") == null)
+                foreach (var (asm, definition) in emitter.Assemblies)
+                    if (selected.Contains(asm))
+                        bodies.EnsureMarkers(definition.MainModule);
             options.Log($"method bodies: {result.Methods} with native code, {result.Clean} recovered completely, {result.WithGaps} with gaps marked in the output, " +
                         $"{result.NotEmitted + result.Crashed} left as stubs ({sw.ElapsedMilliseconds} ms)");
             if (result.GenericShared != 0)
@@ -197,6 +201,12 @@ public static class Decompiler
                 string map = Path.Combine(options.OutputDirectory, "name-map.tsv");
                 sanitizer.WriteMap(map);
                 options.Log($"names:    {sanitizer.Written} names that are no C# identifiers written as legal ones in the source; the list is {map}");
+                if (sanitizer.Clashes.Renamed != 0)
+                {
+                    string clashes = Path.Combine(options.OutputDirectory, "name-clashes.tsv");
+                    sanitizer.Clashes.WriteMap(clashes);
+                    options.Log($"names:    {sanitizer.Clashes.Renamed} members whose names clash in C# (with another member, their type, a parameter) renamed in the source; the list is {clashes}");
+                }
             }
             options.Log($"C# source: {result.Types} types written to {sourceDirectory}, {result.TypesWithErrors} with parts the C# decompiler rejected ({sw.ElapsedMilliseconds} ms)");
         }

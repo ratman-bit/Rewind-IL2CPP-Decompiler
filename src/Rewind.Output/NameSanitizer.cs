@@ -43,8 +43,12 @@ public sealed class NameSanitizer
     private readonly SortedDictionary<string, string> _written = new(StringComparer.Ordinal);
     private readonly object _gate = new();
 
+    /// <summary>The members whose legal names clash in C# where they are (see NameClashes).</summary>
+    internal NameClashes Clashes { get; }
+
     public NameSanitizer(Il2CppModel model)
     {
+        Clashes = new NameClashes(this);
         foreach (TypeDef type in model.Types)
         {
             Note(type.Name, Kind.Type);
@@ -125,6 +129,7 @@ public sealed class NameSanitizer
             identifier.Name = mapped;
             lock (_gate) _written[name] = mapped;
         }
+        Clashes.Apply(tree);
     }
 
     /// <summary>The names written differently, one per line: the metadata's name, a tab, the name in the source.</summary>

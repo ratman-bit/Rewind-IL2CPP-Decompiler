@@ -99,7 +99,12 @@ public sealed partial class HirBuilder
         ReferenceEquals(a, b) ||
         (a is HLocal la && b is HLocal lb && ReferenceEquals(la.Variable, lb.Variable)) ||
         (a is HArg aa && b is HArg ab && aa.Index == ab.Index) ||
-        (a is HField fa && b is HField fb && ReferenceEquals(fa.Field, fb.Field) && (fa.Object == null ? fb.Object == null : fb.Object != null && SameValue(fa.Object, fb.Object)));
+        (a is HField fa && b is HField fb && ReferenceEquals(fa.Field, fb.Field) && (fa.Object == null ? fb.Object == null : fb.Object != null && SameValue(fa.Object, fb.Object))) ||
+        // The struct in one box, named twice ("(Guid)value").
+        (!NoUnboxedValues && a is HTypeExpr { Op: HTypeOp.UnboxAny, Operand: { } ba } ua && b is HTypeExpr { Op: HTypeOp.UnboxAny, Operand: { } bb } ub &&
+         ua.Type is { IsValueType: true } && ua.Type.Key == ub.Type?.Key && SameValue(ba, bb));
+
+    private static readonly bool NoUnboxedValues = Environment.GetEnvironmentVariable("REWIND_NO_UNBOXED_VALUES") != null;
 
     /// <summary>The scalar fields of a struct, as locations under <paramref name="owner"/>; null when they cannot be told apart.</summary>
     private List<Part>? StructLeaves(HExpr owner, TypeSig structType, int offset, int size)

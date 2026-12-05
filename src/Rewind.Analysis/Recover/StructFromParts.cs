@@ -160,8 +160,13 @@ internal static class StructFromParts
         HField f => f.Object == null ? f.Field.Name == "Empty" : Stable(f.Object),
         HCall { Arguments.Length: 0, This: { } on, Method: { Name: var name, IsStatic: false } } => name.StartsWith("get_", StringComparison.Ordinal) && Stable(on),
         HCall { Arguments.Length: 0, This: null, Method: { Name: "get_Empty" or "get_zero" or "get_one" } } => true,
+        // The struct in a box ("(Guid)value"): what each field was read from, read again in one go. (It fails, if
+        // the box holds something else, where the first of the field reads did.)
+        HTypeExpr { Op: HTypeOp.UnboxAny, Operand: { } boxed } unboxed => !NoUnboxedCopies && IsStruct(unboxed.Type) && Stable(boxed),
         _ => false,
     };
+
+    private static readonly bool NoUnboxedCopies = Environment.GetEnvironmentVariable("REWIND_NO_UNBOXED_COPIES") != null;
 
     /// <summary>Structural equality, with property reads compared like field reads.</summary>
     internal static bool Equal(HExpr? a, HExpr? b)

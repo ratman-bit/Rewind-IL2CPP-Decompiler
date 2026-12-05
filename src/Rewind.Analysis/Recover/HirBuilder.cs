@@ -1569,6 +1569,10 @@ public sealed partial class HirBuilder
         HCompare c => IsPure(c.Left) && IsPure(c.Right),
         HConv c => c.Kind < HConvKind.OvfI1 && IsPure(c.Operand),
         HSelect s => IsPure(s.Condition) && IsPure(s.WhenTrue) && IsPure(s.WhenFalse),
+        // The struct in a box, named ("(Guid)value"): the machine code checks the box once and then reads its bytes
+        // as it reads a field of an object (which fails as well when there is none); each of those reads is shown
+        // as one of the struct named anew.
+        HTypeExpr { Op: HTypeOp.UnboxAny, Operand: { } boxed } u when !NoPureUnboxing && u.Target is { IsValueType: true } => IsPure(boxed),
         HTypeExpr t => t.Op is HTypeOp.IsInst or HTypeOp.Default or HTypeOp.SizeOf or HTypeOp.TypeToken && (t.Operand == null || IsPure(t.Operand)),
         // A marker that stands for a value it could not express (a reference or a struct computed with as a number,
         // a struct made from one) does nothing itself: where that value is never used, the marker and its problem
@@ -1583,6 +1587,8 @@ public sealed partial class HirBuilder
             when IsReinterpreted(c, "", c.Method.Name, out HExpr original) => IsPure(original),
         _ => false,
     };
+
+    private static readonly bool NoPureUnboxing = Environment.GetEnvironmentVariable("REWIND_NO_PURE_UNBOXING") != null;
 
     private HExpr Null() => new HConst(null, _object);
 

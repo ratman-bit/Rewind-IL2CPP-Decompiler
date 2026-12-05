@@ -43,6 +43,8 @@ public sealed partial class HirBuilder
     private bool Leaves(HExpr owner, TypeSig type, int offset, int size, int baseOffset, List<Part> output, int depth = 0)
     {
         if (depth > 8) return false;
+        int first = output.Count;
+        bool nested = false;
         // A fixed-size buffer: its elements, of which the compiler's struct names only the first.
         if (!NoFixedBuffers && IsFixedBuffer(type, out FieldSlot element) && !IsStructType(element.Type))
         {
@@ -67,6 +69,7 @@ public sealed partial class HirBuilder
             bool whole = start == slot.Offset && end == slot.Offset + slot.Size;
             if (IsStructType(slot.Type))
             {
+                nested = true;
                 int before = output.Count;
                 if (!Leaves(field, slot.Type, start - slot.Offset, end - start, baseOffset + start - offset, output, depth + 1))
                 {
@@ -81,12 +84,48 @@ public sealed partial class HirBuilder
             else if (whole) output.Add(new Part(baseOffset + slot.Offset - offset, slot.Size, field));
             else return false;
         }
-        // Overlapping fields (a union) cannot be told apart by position.
-        for (int i = 1; i < output.Count; i++)
-            if (output[i].Offset < output[i - 1].Offset + output[i - 1].Size && output[i].Offset >= output[i - 1].Offset)
-                return false;
+        if (NoUnionCovers)
+        {
+            // Overlapping fields (a union) cannot be told apart by position.
+            for (int i = 1; i < output.Count; i++)
+                if (output[i].Offset < output[i - 1].Offset + output[i - 1].Size && output[i].Offset >= output[i - 1].Offset)
+                    return false;
+            return true;
+        }
+        // Overlapping fields (a union): the bytes are those of each member over them, and the parts are one set of
+        // members that covers them once. (Every field met lies wholly inside the range: one across its edge failed
+        // above.) The eight bytes of a decimal after its "hi" are its "ulomidLE", not that and "lo" and "mid" as
+        // well, side by side.
+        var mine = output.GetRange(first, output.Count - first);
+        mine.Sort((a, b) => a.Offset != b.Offset ? a.Offset.CompareTo(b.Offset) : b.Size.CompareTo(a.Size));
+        bool overlaps = false;
+        for (int i = 1; i < mine.Count && !overlaps; i++) overlaps = mine[i].Offset < mine[i - 1].Offset + mine[i - 1].Size;
+        if (!overlaps) return true;
+        if (nested) return false;
+        var cover = new List<Part>();
+        if (_p.Layouts.FieldExactly(type, offset, size) is { } over && !IsStructType(over.Type) && mine.Any(p => p.Value is HField f && ReferenceEquals(f.Field, over.Field)))
+            cover.Add(mine.First(p => p.Value is HField f && ReferenceEquals(f.Field, over.Field)));
+        else
+        {
+            int end = int.MinValue;
+            foreach (Part p in mine)
+            {
+                if (p.Offset < end) continue;
+                cover.Add(p);
+                end = p.Offset + p.Size;
+            }
+        }
+        // Each byte that some member holds is held by the cover.
+        foreach (Part p in mine)
+            for (int b = p.Offset; b < p.Offset + p.Size; b++)
+                if (!cover.Any(c => c.Offset <= b && b < c.Offset + c.Size))
+                    return false;
+        output.RemoveRange(first, output.Count - first);
+        output.AddRange(cover);
         return true;
     }
+
+    private static readonly bool NoUnionCovers = Environment.GetEnvironmentVariable("REWIND_NO_UNION_COVERS") != null;
 
     private static readonly bool NoInheritedParts = Environment.GetEnvironmentVariable("REWIND_NO_INHERITED_PARTS") != null;
     private static readonly bool NoWholeUnions = Environment.GetEnvironmentVariable("REWIND_NO_WHOLE_UNION_PARTS") != null;

@@ -1181,6 +1181,7 @@ public sealed class MethodPipeline
         StructFolding.Run(result, _program, this);
         StructConstruction.Run(result);
         ConstructorFolding.Run(result, _program, this);
+        ForwardingConstructors.Run(result, this);
         DelegateFolding.Run(result, _program);
         // A constructor that hands a lambda to its base class reads as one run of statements only now, and
         // so does the place it was pasted into.

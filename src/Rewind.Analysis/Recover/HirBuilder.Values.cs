@@ -3666,8 +3666,84 @@ public sealed partial class HirBuilder
 
     private static readonly bool NoBoxLifetimes = Environment.GetEnvironmentVariable("REWIND_NO_BOX_LIFETIMES") != null;
 
+    /// <summary>Stores already made as part of a struct assigned whole (see StoredStructWords).</summary>
+    private readonly HashSet<Node> _storedAsStruct = [];
+
+    /// <summary>
+    /// Word 0 and word 1 of one struct stored next to each other (an STP of the two registers it came in), to a place
+    /// that is a struct of that type: the struct assigned there. True when done (the other store is then skipped).
+    /// </summary>
+    private bool StoredStructWords(Node n)
+    {
+        if (NoStructWords || n.In[1].Type.Bytes() != 8 || Eval(n.In[1]) is not SStructWord word) return false;
+        int at = _block.Nodes.IndexOf(n);
+        if (at < 0) return false;
+        // The other half: the next store of the block, with nothing in between that reads or writes memory.
+        Node? other = null;
+        for (int i = at + 1; i < _block.Nodes.Count; i++)
+        {
+            Node next = _block.Nodes[i];
+            if (next.Dead) continue;
+            if (next.Op == Op.Store) { other = next; break; }
+            if (next.Op is Op.Load or Op.Call or Op.TailCall || next.IsTerminator) return false;
+        }
+        if (other == null || other.In[1].Type.Bytes() != 8 || Eval(other.In[1]) is not SStructWord pair || pair.Word == word.Word ||
+            !SameValue(pair.Whole, word.Whole) || word.Whole.Type is not { } type) return false;
+        // Where each goes: the same base, eight bytes apart in the words' order.
+        AddressParts mine = Decompose(n.In[0]), theirs = Decompose(other.In[0]);
+        if (mine.Base == null || !ReferenceEquals(mine.Base, theirs.Base) || !ReferenceEquals(mine.Index, theirs.Index) || mine.Scale != theirs.Scale ||
+            theirs.Offset - mine.Offset != 8L * (pair.Word - word.Word)) return false;
+        Node start = word.Word == 0 ? n.In[0] : other.In[0];
+        if (ResolvePlace(start, _p.Layouts.SizeOf(type).Size) is not PLocation { Type: { } placeType } place || placeType.Key != type.Key) return false;
+        Emit(new HAssign(place.Location, word.Whole), n.Addr);
+        _storedAsStruct.Add(other);
+        return true;
+    }
+
+    /// <summary>
+    /// A word of zeros over a struct whose fields it cuts across (an explicit-layout union zeroed by "this()" or
+    /// "= default", the rest of it written field by field right after): the struct set to its default there. Only
+    /// where every other byte of the struct is written again in this block before anything reads memory, so the
+    /// zeros the default puts there are never seen.
+    /// </summary>
+    private bool ZeroedStruct(Node n)
+    {
+        if (NoStructWords || !n.In[1].IsConstValue(0) || n.In[1].Type.Bytes() != 8) return false;
+        AddressParts a = Decompose(n.In[0]);
+        if (a.Base == null || a.Scale < 0) return false;
+        for (long back = 8; back <= Math.Min(a.Offset, 64); back += 8)
+        {
+            long start = a.Offset - back;
+            if (ResolveParts(a with { Offset = start }, -1) is not PLocation { Type: { IsValueType: true } type } place || type is PrimitiveSig ||
+                type.Definition is not { IsEnum: false }) continue;
+            int size = _p.Layouts.SizeOf(type).Size;
+            if (size < back + 8 || size > 64) continue;
+            // The other bytes, written by the stores that follow before any read.
+            var written = new bool[size];
+            for (long b = back; b < back + 8; b++) written[b] = true;
+            int at = _block.Nodes.IndexOf(n);
+            for (int i = at + 1; i < _block.Nodes.Count && written.Any(w => !w); i++)
+            {
+                Node next = _block.Nodes[i];
+                if (next.Dead) continue;
+                if (next.Op is Op.Load or Op.Call or Op.TailCall || next.IsTerminator) break;
+                if (next.Op != Op.Store) continue;
+                AddressParts to = Decompose(next.In[0]);
+                if (!ReferenceEquals(to.Base, a.Base) || !ReferenceEquals(to.Index, a.Index) || to.Scale != a.Scale) continue;
+                for (long b = to.Offset - start; b < to.Offset - start + next.In[1].Type.Bytes(); b++)
+                    if (b >= 0 && b < size) written[b] = true;
+            }
+            if (written.Any(w => !w)) return false;
+            Emit(new HAssign(place.Location, new HTypeExpr(HTypeOp.Default, type, null) { Type = type }), n.Addr);
+            return true;
+        }
+        return false;
+    }
+
     private void EmitStore(Node n)
     {
+        if (_storedAsStruct.Contains(n)) return;
+        if (StoredStructWords(n)) return;
         // The header of a value boxed in place (its class, and the "not a real object" mark) is not a store
         // the program makes.
         if (_fakeBoxes.Count != 0 && IsFrameAddress(n.In[0], out int boxOffset) &&
@@ -3721,6 +3797,8 @@ public sealed partial class HirBuilder
         // what lasts is the gap between two fields (the word ran from the gap into the next field, stored whole
         // right after), it writes nothing of the program's.
         if (place is PUnknown && LastingPlace(n) is PInternal) return;
+        // (A word of zeros across the fields of a union the rest of which is written right after: its default.)
+        if (place is PUnknown && ZeroedStruct(n)) return;
         // Bytes of untyped stack memory copied into bytes of a struct: the stack memory is a copy of that struct
         // (a struct built on the stack field by field, then copied out eight bytes at a time).
         // (Only from the struct's first bytes: where just a later part of it was put together on the stack, the

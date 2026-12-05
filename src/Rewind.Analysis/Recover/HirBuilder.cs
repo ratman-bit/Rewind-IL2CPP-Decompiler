@@ -1645,6 +1645,12 @@ public sealed partial class HirBuilder
                 Problem(LostRegisterUsed);
                 if (lostRegister.Region >= 0 && lostRegister.Variable >= 0) LostRegistersUsed.Add((lostRegister.Region, lostRegister.Variable));
                 return new HOpaque("undefined") { Type = TypeForBits(n.Type) };
+            case SStructWord word:
+            {
+                const string lone = "a word of a struct used on its own";
+                Problem(lone);
+                return Site(new HOpaque($"word{word.Word}", word.Whole) { Type = TypeForBits(n.Type) }, lone);
+            }
             case SJunk:
                 return new HOpaque("undefined") { Type = TypeForBits(n.Type) };
             default:

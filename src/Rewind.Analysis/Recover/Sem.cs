@@ -233,6 +233,17 @@ internal sealed class SHalf(HExpr whole, bool high, HExpr? part) : Sem
     public HExpr? Part = part;
 }
 
+/// <summary>
+/// Eight bytes of a struct whose fields cannot be told apart word by word (an explicit-layout union: a value at
+/// offset 4 running into the second word), carried in one integer register: word <see cref="Word"/> of the whole.
+/// Two of them, of the same struct, put back together are that struct; one on its own is no value C# has.
+/// </summary>
+internal sealed class SStructWord(HExpr whole, int word) : Sem
+{
+    public HExpr Whole = whole;
+    public int Word = word;
+}
+
 /// <summary>Two independent 4-byte values travelling together in 64 bits (how compilers move pairs of floats).</summary>
 internal sealed class SPair(HExpr low, HExpr high) : Sem
 {

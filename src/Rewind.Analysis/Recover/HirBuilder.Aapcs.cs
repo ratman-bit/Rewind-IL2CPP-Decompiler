@@ -129,8 +129,21 @@ public sealed partial class HirBuilder
     /// A struct rebuilt from the registers (or stack slots) it is handed over in. Where every field comes from
     /// the same struct at the same place, that struct is the value; otherwise a temporary is filled field by field.
     /// </summary>
+    private static readonly bool NoStructWords = Environment.GetEnvironmentVariable("REWIND_NO_STRUCT_WORDS") != null;
+
+    /// <summary>The struct two words carry, where they are word 0 and word 1 of one struct of that type.</summary>
+    private HExpr? StructOfWords(Node? first, Node? second, TypeSig structType)
+    {
+        if (NoStructWords || first == null || second == null) return null;
+        if (Eval(first) is not SStructWord { Word: 0 } low || Eval(second) is not SStructWord { Word: 1 } high) return null;
+        if (!SameValue(low.Whole, high.Whole) || low.Whole.Type is not { } type || type.Key != structType.Key) return null;
+        return low.Whole;
+    }
+
     private HExpr StructFromRegisters(IReadOnlyList<Node?> nodes, TypeSig structType, Carried how, ulong address)
     {
+        // (Two words of one struct whose fields cannot be told apart word by word: handed on whole.)
+        if (how == Carried.Words && nodes.Count == 2 && StructOfWords(nodes[0], nodes[1], structType) is { } carried) return carried;
         TypeLayout layout = _p.Layouts.Of(structType);
         HVar whole = _h.NewLocal(structType, "s");
         whole.AddressTaken = true;
@@ -229,7 +242,7 @@ public sealed partial class HirBuilder
             {
                 if (r + word >= regs.IntArgs.Length || !_fn.Params.TryGetValue(regs.IntArgs[r + word], out Node? reg)) continue;
                 List<Part>? leaves = StructLeaves(arg, type, 8 * word, Math.Min(8, size - 8 * word));
-                _sem[reg] = leaves != null ? new SParts(leaves, 8) : SJunk.Instance;
+                _sem[reg] = leaves != null ? new SParts(leaves, 8) : !NoStructWords && size > 8 ? new SStructWord(arg, word) : SJunk.Instance;
             }
             return;
         }
@@ -277,7 +290,8 @@ public sealed partial class HirBuilder
             {
                 if (!projs.TryGetValue(word == 0 ? CallResult.IntReturn : CallResult.IntReturn2, out Node? reg)) continue;
                 List<Part>? leaves = StructLeaves(new HLocal(t) { Type = returnType }, returnType, 8 * word, Math.Min(8, size - 8 * word));
-                _sem[reg] = leaves != null ? new SParts(leaves, 8) : SJunk.Instance;
+                _sem[reg] = leaves != null ? new SParts(leaves, 8)
+                    : !NoStructWords && size > 8 ? new SStructWord(new HLocal(t) { Type = returnType }, word) : SJunk.Instance;
             }
             return;
         }

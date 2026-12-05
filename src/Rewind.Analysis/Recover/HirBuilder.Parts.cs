@@ -102,6 +102,8 @@ public sealed partial class HirBuilder
         for (int i = 1; i < mine.Count && !overlaps; i++) overlaps = mine[i].Offset < mine[i - 1].Offset + mine[i - 1].Size;
         if (!overlaps) return true;
         if (nested) return false;
+        // The one member over exactly these bytes, as a read of just them finds it (see FieldPlace); otherwise
+        // members side by side, the widest first at each place.
         var cover = new List<Part>();
         if (_p.Layouts.FieldExactly(type, offset, size) is { } over && !IsStructType(over.Type) && mine.Any(p => p.Value is HField f && ReferenceEquals(f.Field, over.Field)))
             cover.Add(mine.First(p => p.Value is HField f && ReferenceEquals(f.Field, over.Field)));

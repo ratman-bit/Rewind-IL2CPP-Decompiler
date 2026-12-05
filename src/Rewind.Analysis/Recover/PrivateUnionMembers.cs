@@ -15,9 +15,11 @@ internal static class PrivateUnionMembers
 {
     private static readonly bool Disabled = Environment.GetEnvironmentVariable("REWIND_NO_PRIVATE_UNION_MEMBERS") != null;
 
-    public static void Run(HMethod method, ProgramAnalysis program)
+    /// <summary>True when a write was taken apart (the struct may now be made whole again: see StructFolding).</summary>
+    public static bool Run(HMethod method, ProgramAnalysis program)
     {
-        if (Disabled) return;
+        if (Disabled) return false;
+        bool split = false;
         var parts = new Dictionary<FieldDef, List<FieldSlot>?>();
         List<FieldSlot>? PartsOf(FieldDef field) =>
             parts.TryGetValue(field, out List<FieldSlot>? known) ? known : parts[field] = Find(field, method.Method, program);
@@ -45,12 +47,17 @@ internal static class PrivateUnionMembers
                     {
                         int shift = (part.Offset - start) * 8;
                         HExpr bits = shift == 0 ? whole : new HBinary(HBinaryOp.ShrUn, whole, new HConst(shift, Int(program))) { Type = whole.Type };
+                        // (A constant's bytes are constants: "new Color32(255, 0, 0, 255)", not casts of shifts.)
+                        HExpr piece = whole is HConst { Value: int or long or uint or ulong } known
+                            ? new HConst(PartOf(Convert.ToInt64(known.Value), shift, part.Size, part.Type), part.Type)
+                            : new HConv(Narrow(part.Size), bits) { Type = part.Type };
                         replacement.Add(new HAssign(new HField { Object = owner, Field = part.Field, DeclaringType = target.DeclaringType, Type = part.Type },
-                            new HConv(Narrow(part.Size), bits) { Type = part.Type }) { Address = assign.Address });
+                            piece) { Address = assign.Address });
                     }
                     s.RemoveAt(i);
                     s.InsertRange(i, replacement);
                     i += replacement.Count - 1;
+                    split = true;
                     continue;
                 }
                 // Reads: the parts put together. (Not where the member's address is taken: that stays.)
@@ -76,6 +83,20 @@ internal static class PrivateUnionMembers
                 });
             }
         }
+        return split;
+    }
+
+    /// <summary>The bytes of a constant at a place, as the constant the part's type holds (as the field reads them).</summary>
+    private static object PartOf(long value, int shift, int size, TypeSig type)
+    {
+        ulong bits = shift >= 64 ? 0 : (ulong)value >> shift;
+        bool signed = type is PrimitiveSig { Element: Rewind.Runtime.Il2CppTypeEnum.I1 or Rewind.Runtime.Il2CppTypeEnum.I2 or Rewind.Runtime.Il2CppTypeEnum.I4 };
+        return size switch
+        {
+            1 => signed ? (int)(sbyte)bits : (int)(byte)bits,
+            2 => signed ? (int)(short)bits : (int)(ushort)bits,
+            _ => (int)(uint)bits,
+        };
     }
 
     /// <summary>A place that can be named twice for the same value: a variable, an argument, a field of one.</summary>

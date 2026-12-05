@@ -706,6 +706,7 @@ public sealed class MethodPipeline
             StructFolding.Run(result, _program, this);
             _inlineFolding.Run(result);
         }
+        MergedStructs.Run(result, _program);
         StructFromParts.Run(result, this);
         WriteBacks.Run(result, _program);
         // (Before accessors are put back: what the pasted-in code reads is still the field it is.)
@@ -714,7 +715,8 @@ public sealed class MethodPipeline
         ListClearFolding.Run(result);
         AccessorFolding.Run(result, _program);
         LibraryInternals.Run(result, _program);
-        PrivateUnionMembers.Run(result, _program);
+        // (A union member written whole, taken apart into the members it lies over: those may make the struct in one go.)
+        if (PrivateUnionMembers.Run(result, _program) && !NoStructsAgain) StructFolding.Run(result, _program, this);
         HiddenImplementations.Run(result, _program);
         BaseConstructorCalls.Run(result, this, _program);
         ConstructorFolding.MarkRawConstructors(result);

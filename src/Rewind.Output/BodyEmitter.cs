@@ -84,6 +84,7 @@ public sealed class BodyEmitter
     // ---- marker methods ----------------------------------------------------------------------------------------
 
     private static readonly bool NoGapHandler = Environment.GetEnvironmentVariable("REWIND_NO_GAP_HANDLER") != null;
+    private static readonly bool NoNoteAfterBase = Environment.GetEnvironmentVariable("REWIND_NO_NOTE_AFTER_BASE") != null;
 
     private Markers MarkersFor(ModuleDefinition module)
     {
@@ -255,6 +256,17 @@ public sealed class BodyEmitter
             _ => !t.ContainsGenericParameter,
         };
 
+        private string? _pendingNote;
+        private HStmt? _noteAfter;
+
+        private void EmitNote()
+        {
+            if (_pendingNote == null) return;
+            _il.Emit(OpCodes.Ldstr, _pendingNote);
+            _il.Emit(OpCodes.Call, _owner.MarkersFor(_module).Note);
+            _pendingNote = null;
+        }
+
         public void Run()
         {
             foreach (HVar v in _h.Locals)
@@ -267,12 +279,19 @@ public sealed class BodyEmitter
             }
             foreach (HBlock b in _h.Blocks) _labels[b] = Instruction.Create(OpCodes.Nop);
 
+            // The note of what was not recovered goes first - in a constructor, right after the call of the base
+            // class's (or another of its own) constructor that starts it: the C# written from it says that call as
+            // ": base(...)" only where nothing comes before it.
+            HStmt? noteAfter = null;
             if (_h.Problems.Count != 0)
             {
                 string note = $"{_h.Problems.Count} part(s) of this method were not recovered: " + string.Join("; ", _h.Problems.Distinct().Take(4));
-                _il.Emit(OpCodes.Ldstr, note);
-                _il.Emit(OpCodes.Call, _owner.MarkersFor(_module).Note);
+                if (!NoNoteAfterBase && _method.IsConstructor && !_method.IsStatic && _h.Blocks.Count != 0 && _h.TryRegions.Count == 0)
+                    noteAfter = _h.Blocks[0].Statements.FirstOrDefault(x => x is HEval { Expression: HCall { Method.Name: ".ctor", This: HArg { Index: -1 } } });
+                _pendingNote = note;
+                if (noteAfter == null) EmitNote();
             }
+            _noteAfter = noteAfter;
 
             if (_h.TryRegions.Count != 0)
             {
@@ -329,7 +348,11 @@ public sealed class BodyEmitter
                     ReferenceEquals(entry, items[i + 1].Region!.Entry))
                     next = entry;
                 bool terminated = false;
-                foreach (HStmt s in block.Statements) terminated = Statement(s, next);
+                foreach (HStmt s in block.Statements)
+                {
+                    terminated = Statement(s, next);
+                    if (_noteAfter != null && ReferenceEquals(s, _noteAfter)) EmitNote();
+                }
                 if (!terminated)
                 {
                     // A block that simply ends continues nowhere defined; make that explicit and verifiable.

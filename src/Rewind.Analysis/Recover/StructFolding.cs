@@ -710,93 +710,133 @@ internal static class StructFolding
             HVar? inLocal = !NoPartsAcross && root is HLocal { Variable: var variable, Type: not (ByRefSig or PointerSig) } ? variable : null;
             HVar? own = block.Scope < 0 ? inLocal : null;
 
-            // The run: stores into fields of this one place, with nothing between them but values on their way.
-            var stores = new List<Store>();
-            var seen = new HashSet<FieldDef>();
-            for (int j = i; j < s.Count && j - i < 96; j++)
+            List<Store> stores = [];
+            List<int> repeats = [];
+            HStmt? folded = null;
+            int end = -1;
+            foreach (bool withRepeats in new[] { false, true })
             {
-                if (s[j] is HAssign { Target: HField { Object: { } o } g } a && ReferenceEquals(g.Field.DeclaringType, owner) && HirCleanup.Same(o, place))
+                // The run: stores into fields of this one place, with nothing between them but values on their way.
+                stores = new List<Store>();
+                var seen = new HashSet<FieldDef>();
+                repeats = new List<int>();
+                bool repeatable = false, overwritten = false;
+                for (int j = i; j < s.Count && j - i < 96; j++)
                 {
-                    if (!seen.Add(g.Field)) break;
-                    // In a union, a store over bytes that were filled already starts something new.
-                    if (shared != null && stores.Any(x => SharesBytes(shared, x.Field, g.Field))) break;
-                    stores.Add(new Store { Index = j, Statement = a, Field = g.Field, Value = a.Value });
+                    if (s[j] is HAssign { Target: HField { Object: { } o } g } a && ReferenceEquals(g.Field.DeclaringType, owner) && HirCleanup.Same(o, place))
+                    {
+                        // The same field given the same value again (two of the machine code's zeroing stores overlap
+                        // there): that store a second time, which changes nothing.
+                        // (Only among the run's own stores: one after other work is the start of the next value made
+                        // there, "v = default; ..; v.y = 0f; v.z = t; v.x = u" being "v = new Vector3(u, 0f, t)".)
+                        if (!NoRepeatsInRun && stores.FirstOrDefault(x => ReferenceEquals(x.Field, g.Field)) is { TempAt: < 0 } before &&
+                            Repeats(before.Value, a.Value) &&
+                            Enumerable.Range(before.Index + 1, j - before.Index - 1).All(k => repeats.Contains(k) || stores.Any(x => x.Index == k)))
+                        {
+                            repeatable = true;
+                            if (withRepeats)
+                            {
+                                repeats.Add(j);
+                                continue;
+                            }
+                        }
+                        if (!seen.Add(g.Field))
+                        {
+                            overwritten = true;
+                            break;
+                        }
+                        // In a union, a store over bytes that were filled already starts something new.
+                        if (shared != null && stores.Any(x => SharesBytes(shared, x.Field, g.Field))) break;
+                        stores.Add(new Store { Index = j, Statement = a, Field = g.Field, Value = a.Value });
+                        continue;
+                    }
+                    // (Not one that reads the place being filled: what it reads there is what the stores before it left,
+                    // and the run made one assignment would move them all to one side of it.)
+                    if (s[j] is HAssign { Target: HLocal t } load && usage.IsTemp(t.Variable) && HirBuilder.IsPure(load.Value) &&
+                        (NoReadsInRun || !ReadsPlace(s[j], place, inLocal))) continue;
+                    // Something else being filled at the same time (the compiler clears a struct in whatever
+                    // order suits it): it can stay where it is as long as it has nothing to do with this place.
+                    if (IsBystander(s[j], place, pipeline)) continue;
+                    // A struct in a variable of the method is memory nothing else reaches: what does not name the
+                    // variable - a call too - leaves it alone. The compiler fills such a struct field by field
+                    // between the other work ("v.x = 0; t = Random.Range(..); v.z = 0; v.y = t * k"), where the
+                    // source made it in one go ("new Vector3(0, t * k, 0)"), as the argument of a call it then
+                    // pasted in. Outside a try region, nothing can see it half filled when one of those calls
+                    // throws: the variable is gone then.
+                    if (own != null && s[j] is HAssign or HEval && !MentionsStatement(s[j], own)) continue;
+                    break;
+                }
+                if (shared != null && !Tiles(shared, stores))
+                {
+                    if (withRepeats || !repeatable) break;
                     continue;
                 }
-                // (Not one that reads the place being filled: what it reads there is what the stores before it left,
-                // and the run made one assignment would move them all to one side of it.)
-                if (s[j] is HAssign { Target: HLocal t } load && usage.IsTemp(t.Variable) && HirBuilder.IsPure(load.Value) &&
-                    (NoReadsInRun || !ReadsPlace(s[j], place, inLocal))) continue;
-                // Something else being filled at the same time (the compiler clears a struct in whatever
-                // order suits it): it can stay where it is as long as it has nothing to do with this place.
-                if (IsBystander(s[j], place, pipeline)) continue;
-                // A struct in a variable of the method is memory nothing else reaches: what does not name the
-                // variable - a call too - leaves it alone. The compiler fills such a struct field by field
-                // between the other work ("v.x = 0; t = Random.Range(..); v.z = 0; v.y = t * k"), where the
-                // source made it in one go ("new Vector3(0, t * k, 0)"), as the argument of a call it then
-                // pasted in. Outside a try region, nothing can see it half filled when one of those calls
-                // throws: the variable is gone then.
-                if (own != null && s[j] is HAssign or HEval && !MentionsStatement(s[j], own)) continue;
-                break;
-            }
-            if (shared != null && !Tiles(shared, stores)) continue;
-            int end = stores[^1].Index;
+                end = stores[^1].Index;
 
-            // The struct cleared whole right before the run ("v = default; v.y = t"): the fields the run leaves out
-            // are the zeros of that. (The compiler clears a struct once and stores only what is not zero, where the
-            // source made it in one go - "new Vector3(0, t, 0)" - as the argument of something it then pasted in.)
-            // (Not for a struct of a generic class: its fields are declared with the class's own type parameters,
-            // which only the class itself can name - a zero "of type T" written into another assembly's code is
-            // nothing that assembly can be written with.)
-            if (!NoClearedFirst && shared == null && seen.Count < owner.Fields.Count(f => !f.IsStatic) &&
-                owner.GenericParameters.Length == 0 && place.Type is not GenericInstSig)
-            {
-                int clearedAt = -1;
-                for (int d = i - 1; d >= 0 && i - d <= 8; d--)
+                // The struct cleared whole right before the run ("v = default; v.y = t"): the fields the run leaves out
+                // are the zeros of that. (The compiler clears a struct once and stores only what is not zero, where the
+                // source made it in one go - "new Vector3(0, t, 0)" - as the argument of something it then pasted in.)
+                // (Not for a struct of a generic class: its fields are declared with the class's own type parameters,
+                // which only the class itself can name - a zero "of type T" written into another assembly's code is
+                // nothing that assembly can be written with.)
+                if (!NoClearedFirst && shared == null && seen.Count < owner.Fields.Count(f => !f.IsStatic) &&
+                    owner.GenericParameters.Length == 0 && place.Type is not GenericInstSig)
                 {
-                    if (s[d] is HAssign { Target: var whole, Value: var given } && HirCleanup.Same(whole, place))
+                    int clearedAt = -1;
+                    for (int d = i - 1; d >= 0 && i - d <= 8; d--)
                     {
-                        if (given is HTypeExpr { Op: HTypeOp.Default }) clearedAt = d;
+                        if (s[d] is HAssign { Target: var whole, Value: var given } && HirCleanup.Same(whole, place))
+                        {
+                            if (given is HTypeExpr { Op: HTypeOp.Default }) clearedAt = d;
+                            break;
+                        }
+                        if (s[d] is HAssign { Target: HLocal t } load && usage.IsTemp(t.Variable) && HirBuilder.IsPure(load.Value) && (own == null || !MentionsStatement(s[d], own))) continue;
+                        if (IsBystander(s[d], place, pipeline)) continue;
                         break;
                     }
-                    if (s[d] is HAssign { Target: HLocal t } load && usage.IsTemp(t.Variable) && HirBuilder.IsPure(load.Value) && (own == null || !MentionsStatement(s[d], own))) continue;
-                    if (IsBystander(s[d], place, pipeline)) continue;
-                    break;
+                    if (clearedAt >= 0)
+                        foreach (FieldDef f in owner.Fields)
+                            if (!f.IsStatic && seen.Add(f))
+                                stores.Add(new Store { Index = clearedAt, Statement = (HAssign)s[clearedAt], Field = f, Value = ZeroOf(f.Type) });
                 }
-                if (clearedAt >= 0)
-                    foreach (FieldDef f in owner.Fields)
-                        if (!f.IsStatic && seen.Add(f))
-                            stores.Add(new Store { Index = clearedAt, Statement = (HAssign)s[clearedAt], Field = f, Value = ZeroOf(f.Type) });
-            }
 
-            // Values that reached their store through a temporary of this block.
-            foreach (Store store in stores)
-            {
-                if (store.Value is not HLocal temp || !usage.IsTemp(temp.Variable)) continue;
-                for (int d = store.Index - 1; d >= 0; d--)
-                {
-                    if (s[d] is not HAssign { Target: HLocal t } def || !ReferenceEquals(t.Variable, temp.Variable)) continue;
-                    if (Movable(def.Value, s, d, end, store.Statement))
-                    {
-                        store.Value = def.Value;
-                        store.TempAt = d;
-                    }
-                    break;
-                }
-            }
-            // ... and values kept in a variable that still holds a field of a struct: what a copy is made of when
-            // the compiler read the field once for two copies ("t = item.name" before a test, then
-            // "a.name = t" on one way and "b.name = t" on the other).
-            if (!NoHeldParts)
+                // Values that reached their store through a temporary of this block.
                 foreach (Store store in stores)
-                    if (store.TempAt < 0 && Unconverted(store.Value, store.Field.Type) is HLocal { Variable: var kept } && !kept.AddressTaken)
-                        store.Held = HeldPart(method, block, store.Index, kept, predecessors ??= Predecessors(method));
+                {
+                    if (store.Value is not HLocal temp || !usage.IsTemp(temp.Variable)) continue;
+                    for (int d = store.Index - 1; d >= 0; d--)
+                    {
+                        if (s[d] is not HAssign { Target: HLocal t } def || !ReferenceEquals(t.Variable, temp.Variable)) continue;
+                        if (Movable(def.Value, s, d, end, store.Statement))
+                        {
+                            store.Value = def.Value;
+                            store.TempAt = d;
+                        }
+                        break;
+                    }
+                }
+                // ... and values kept in a variable that still holds a field of a struct: what a copy is made of when
+                // the compiler read the field once for two copies ("t = item.name" before a test, then
+                // "a.name = t" on one way and "b.name = t" on the other).
+                if (!NoHeldParts)
+                    foreach (Store store in stores)
+                        if (store.TempAt < 0 && Unconverted(store.Value, store.Field.Type) is HLocal { Variable: var kept } && !kept.AddressTaken)
+                            store.Held = HeldPart(method, block, store.Index, kept, predecessors ??= Predecessors(method));
 
-            HStmt? folded = Fold(method, place, owner, stores, s, end, program, pipeline, whole: shared != null, own: inLocal != null, guarded: block.Scope >= 0);
+                // (Taken as one value with a store repeated in it, the run must not be followed at once by another
+                // value for one of its fields: then the zeros were a clear of their own, and the stores from the
+                // repeated one on are the value made next.)
+                folded = withRepeats && overwritten ? null
+                    : Fold(method, place, owner, stores, s, end, program, pipeline, whole: shared != null, own: inLocal != null, guarded: block.Scope >= 0);
+                // (The same value stored again ends the run first: it may be the start of the next value made there,
+                // "x = 0; y = 0; y = 0; z = t; x = u" being a clear and then "new Vector3(u, 0f, t)". Only where the run
+                // as it stands makes nothing is it taken as a store repeated within one value.)
+                if (folded != null || withRepeats || !repeatable) break;
+            }
             if (folded == null) continue;
 
             folded.Address = stores[0].Statement.Address;
-            var remove = new HashSet<int>();
+            var remove = new HashSet<int>(repeats);
             foreach (Store store in stores)
             {
                 remove.Add(store.Index);
@@ -845,6 +885,17 @@ internal static class StructFolding
     /// A constructor of a struct that does nothing but put its parameters and constants into fields: making
     /// such a struct computes nothing and touches nothing.
     /// </summary>
+    private static readonly bool NoRepeatsInRun = Environment.GetEnvironmentVariable("REWIND_NO_REPEATS_IN_RUN") != null;
+
+    /// <summary>A second store of a value that is certainly the first one's: the same constant, or the same variable read.</summary>
+    private static bool Repeats(HExpr first, HExpr second) => (first, second) switch
+    {
+        (HConst x, HConst y) => SameConst(x.Value, y.Value) || IsZero(x) && IsZero(y),
+        (HTypeExpr { Op: HTypeOp.Default } x, HTypeExpr { Op: HTypeOp.Default } y) => x.Target?.Key == y.Target?.Key,
+        (HLocal { Variable: var x }, HLocal { Variable: var y }) => ReferenceEquals(x, y) && !x.AddressTaken,
+        _ => false,
+    };
+
     internal static bool OnlyStores(MethodDef constructor, TypeSig? made, MethodPipeline pipeline)
     {
         if (!constructor.DeclaringType.IsValueType) return false;

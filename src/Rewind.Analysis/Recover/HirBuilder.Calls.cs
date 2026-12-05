@@ -2361,12 +2361,17 @@ public sealed partial class HirBuilder
                 // (Results of different classes - an overriding getter's narrower one, say - are each a reference:
                 // what the calls give is their common class.)
                 (m.ReturnType.Key != first.ReturnType.Key && (NoJoinedDispatchResults || !IsReference(m.ReturnType) || !IsReference(first.ReturnType))) ||
-                m.Parameters.Zip(first.Parameters).Any(p => p.First.Type.Key != p.Second.Type.Key))
+                // (Parameters of different classes - "WriteValue(string)" on one way, "WriteValue(object)" on the
+                // other - are each a reference in the same register: each way's call is given what that way put there.)
+                m.Parameters.Zip(first.Parameters).Any(p => p.First.Type.Key != p.Second.Type.Key &&
+                    (NoJoinedDispatchParameters || !IsReference(p.First.Type) || !IsReference(p.Second.Type) ||
+                     p.First.Type is GenericParamSig || p.Second.Type is GenericParamSig)))
                 return null;
         return ways;
     }
 
     private static readonly bool NoNestedMergedTargets = Environment.GetEnvironmentVariable("REWIND_NO_NESTED_MERGED_TARGETS") != null;
+    private static readonly bool NoJoinedDispatchParameters = Environment.GetEnvironmentVariable("REWIND_NO_JOINED_DISPATCH_PARAMETERS") != null;
 
     /// <summary>
     /// A merged code pointer some of whose ways in are merges themselves (ways that met before this point), each

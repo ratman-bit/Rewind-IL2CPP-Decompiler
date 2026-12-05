@@ -51,6 +51,8 @@ public sealed class HelperMatchReport
 /// </summary>
 public sealed class HelperLibrary
 {
+    private static readonly bool NoInitPairs = Environment.GetEnvironmentVariable("REWIND_NO_INIT_PAIRS") != null;
+
     public string Unity = "", Platform = "", Arch = "";
     public List<HelperSignature> Entries = [];
 
@@ -209,6 +211,15 @@ public sealed class HelperLibrary
         {
             if (claims.TryGetValue(address, out HelperInfo? other))
             {
+                // The two metadata initializers can be one function (one name a tail jump into the other's code, or
+                // the linker keeping one copy): it is the one whose result the code uses - the other's callers
+                // ignore what it returns.
+                if (!NoInitPairs && other.Kind == HelperKind.MetadataInit && entry.Info.Kind == HelperKind.MetadataInitInline)
+                {
+                    claims[address] = entry.Info;
+                    return;
+                }
+                if (!NoInitPairs && other.Kind == HelperKind.MetadataInitInline && entry.Info.Kind == HelperKind.MetadataInit) return;
                 // Two different helpers cannot be the same function: trust neither.
                 if (other.Kind != entry.Info.Kind && stage == MatchStage.Exact && result.Stage[address] == MatchStage.Exact) conflicted.Add(address);
                 return;

@@ -926,7 +926,11 @@ public sealed partial class HirBuilder
                 : declarations.FirstOrDefault(d => ReferenceEquals(d.DeclaringType.Assembly, _method.DeclaringType.Assembly)) ?? declarations[0];
             if (TryBuildPInvokeCall(call, declaration, tail)) return;
         }
-        Problem($"call to unidentified native function 0x{info.Target:X}");
+        // (A function imported by name - the C++ runtime's, as a handler whose exception handling was not rebuilt
+        // calls it - is reported by that name.)
+        if (_p.Model.Image is Rewind.Binary.ElfImage elf && elf.ImportStubs.TryGetValue(info.Target, out string? imported) && imported.Length != 0)
+            Problem($"call to imported function {imported}");
+        else Problem($"call to unidentified native function 0x{info.Target:X}");
         var args = new List<HExpr>();
         for (int i = 0; i < 4; i++)
         {

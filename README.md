@@ -286,6 +286,13 @@ numbers don't say how well it recognizes the runtime of other Android builds. A 
 two libraries, applied to the other version's build, made no wrong identification; it recognized 147 of 184 and
 149 of 185 functions there.
 
+A third Android library, for 2021.3.30f1, was made from that version's Release and Master builds of the project
+(118 signatures; on both builds every runtime function it names was found, with no wrong identification). The
+Unity 6 libraries recognize only 21 and 22 of their functions on a 2021.3.30f1 build, and 2021.3's runtime folds
+its two metadata initializers into one function; each of the three Android libraries on the other two versions'
+builds made no wrong identification. On the 2021.3.30f1 build of the test project, the whole game came out
+96.9% complete with its own library (100,542 of 103,792 bodies), against 89.2% with the 6000.1.17f1 library.
+
 | What was checked | Android ARM64 | The same project for Windows x64 |
 | --- | --- | --- |
 | Complete bodies, the project's own assembly | 503 of 516 (97.5%) | 508 of 516 (98.4%) |
@@ -351,7 +358,7 @@ addresses whose base has no known type, and stack buffers used as data.
   What is left uses the other class's private members directly: it reads correctly, but it doesn't compile, and
   the rebuilt assembly fails at that spot when run.
 - Signature libraries come with Rewind for the six Unity versions in the table above for Windows x64, and
-  for 6000.1.17f1 and 6000.3.12f1 for Android ARM64. A game built with another version is read with whichever library
+  for 2021.3.30f1, 6000.1.17f1 and 6000.3.12f1 for Android ARM64. A game built with another version is read with whichever library
   recognizes most of its runtime, helped by the few functions Rewind finds by their use, and fewer bodies come
   out complete the further apart the versions are (the numbers are under the table). The best result needs a
   library built for the game's exact version (see below).
@@ -379,7 +386,7 @@ functions that are called too rarely, or in too many forms, to be told by their 
 
 Rewind works best with a signature library for the exact Unity version a game was built with. It comes with
 libraries for 2020.3.49f1, 2021.3.45f2, 2022.3.62f3, 6000.0.85f2, 6000.2.9f1 and 6000.3.12f1 (Windows x64),
-and for 6000.1.17f1 and 6000.3.12f1 (Android ARM64). For any other version it tries every library it has, nearest version first, and uses the one that recognizes
+and for 2021.3.30f1, 6000.1.17f1 and 6000.3.12f1 (Android ARM64). For any other version it tries every library it has, nearest version first, and uses the one that recognizes
 the most kinds of runtime function. To make a library for another version:
 
 1. Install that Unity version and build any project with IL2CPP for Windows x64. Keep the

@@ -315,10 +315,15 @@ internal static class SigLab
         var agree = new Dictionary<MatchStage, int>();
         var unnamed = new Dictionary<MatchStage, int>();
         int wrong = 0;
+        // (The two metadata initializers as one function - each name a jump into the same code: the one whose result
+        // the code uses, as RuntimeHelpers names it from symbols.)
+        var inlineBodies = new HashSet<ulong>(truth.ByAddress.Where(kv => kv.Value.Kind == HelperKind.MetadataInitInline).Select(kv => index.ThunkTarget(kv.Key)));
         foreach (var (address, info) in matched.ByAddress)
         {
             MatchStage stage = report.Stage[address];
             HelperKind expected = truth.KindAt(address);
+            if (expected == HelperKind.MetadataInit && info.Kind == HelperKind.MetadataInitInline && inlineBodies.Contains(index.ThunkTarget(address)))
+                expected = HelperKind.MetadataInitInline;
             if (expected == info.Kind) agree[stage] = agree.GetValueOrDefault(stage) + 1;
             else if (expected == HelperKind.None) unnamed[stage] = unnamed.GetValueOrDefault(stage) + 1;
             else

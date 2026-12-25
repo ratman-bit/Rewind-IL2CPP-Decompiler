@@ -1884,7 +1884,14 @@ public sealed partial class HirBuilder
                     }
                     if (i.Mnemonic == Iced.Intel.Mnemonic.Call || i.Mnemonic == Iced.Intel.Mnemonic.Jmp)
                     {
-                        if (i.Op0Kind == Iced.Intel.OpKind.Register) through = true;
+                        if (i.Op0Kind == Iced.Intel.OpKind.Register || (i.Op0Kind == Iced.Intel.OpKind.Memory && !i.IsIPRelativeMemoryOperand))
+                        {
+                            through = true;
+                            if (i.Op0Kind == Iced.Intel.OpKind.Memory && classIn != Iced.Intel.Register.None &&
+                                i.MemoryBase == classIn && i.MemoryIndex != Iced.Intel.Register.None && i.MemoryIndexScale == 8 &&
+                                (long)i.MemoryDisplacement64 == _p.Klass.VTable)
+                                entry = true;
+                        }
                         else if (i.Mnemonic == Iced.Intel.Mnemonic.Call && i.Op0Kind == Iced.Intel.OpKind.NearBranch64)
                         {
                             HelperKind? asked = _p.Resolve(i.NearBranchTarget).Helper?.Kind;

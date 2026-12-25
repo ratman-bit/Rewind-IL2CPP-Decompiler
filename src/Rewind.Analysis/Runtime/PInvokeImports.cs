@@ -34,7 +34,11 @@ public static partial class PInvokeImports
                 declarations.Add(method);
         if (declarations.Count == 0) return result;
         // (A library made from a build that imports nothing by name does not have the resolver.)
-        if (resolvers.Count == 0 && arm64 && ResolverByUse(context!, declarations) is not 0 and var byUse) resolvers.Add(byUse);
+        if (resolvers.Count == 0)
+        {
+            ulong byUse = arm64 ? ResolverByUse(context!, declarations) : ResolverByUseX64(model.Image, declarations);
+            if (byUse != 0) resolvers.Add(byUse);
+        }
         if (resolvers.Count == 0) return result;
         foreach (MethodDef method in declarations)
         {
@@ -138,6 +142,80 @@ public static partial class PInvokeImports
         int charSet = (int)memory.GetValueOrDefault(p + 36, PInvokeImport.CharSetAnsi);
         bool noMangle = memory.GetValueOrDefault(p + 44) != 0;
         return new PInvokeImport(method, module, entry, convention, charSet, noMangle, setLastError, slot);
+    }
+
+    /// <summary>
+    /// Finds the x64 P/Invoke resolver by what the wrappers do with it: each hands one function the address of
+    /// a PInvokeArguments record in its frame (in RCX) and keeps the returned pointer (RAX) in a static slot.
+    /// </summary>
+    internal static ulong ResolverByUseX64(NativeImage image, List<MethodDef> declarations)
+    {
+        var candidates = new Dictionary<ulong, int>();
+        int read = 0;
+        foreach (MethodDef method in declarations)
+        {
+            ReadOnlySpan<byte> span = image.SpanToSectionEnd(method.Address);
+            if (span.Length == 0) continue;
+            var decoder = Iced.Intel.Decoder.Create(64, new ByteArrayCodeReader(span[..Math.Min(span.Length, 4096)].ToArray()), method.Address);
+            var registers = new Dictionary<Register, Value>();
+            long depth = 0;
+            ulong pending = 0;
+            bool recorded = false;
+            long? StackAddress(in Instruction ins)
+            {
+                if (ins.MemoryIndex != Register.None) return null;
+                if (ins.MemoryBase == Register.RSP) return depth + (long)ins.MemoryDisplacement64;
+                if (registers.TryGetValue(ins.MemoryBase, out Value b) && b.StackRelative) return b.Number + (long)ins.MemoryDisplacement64;
+                return null;
+            }
+            for (int i = 0; i < 400 && !recorded; i++)
+            {
+                decoder.Decode(out Instruction ins);
+                if (ins.IsInvalid || ins.FlowControl is FlowControl.Return or FlowControl.IndirectBranch) break;
+                Register dest = ins.OpCount > 0 && ins.Op0Kind == OpKind.Register ? ins.Op0Register.GetFullRegister() : Register.None;
+                switch (ins.Mnemonic)
+                {
+                    case Mnemonic.Mov when dest != Register.None && ins.Op1Kind == OpKind.Register && ins.Op1Register == Register.RSP:
+                        registers[dest] = new Value(true, depth);
+                        continue;
+                    case Mnemonic.Push:
+                        depth -= 8;
+                        continue;
+                    case Mnemonic.Sub when dest == Register.RSP && ins.Op1Kind != OpKind.Register:
+                        depth -= (long)ins.GetImmediate(1);
+                        continue;
+                    case Mnemonic.Add when dest == Register.RSP && ins.Op1Kind != OpKind.Register:
+                        depth += (long)ins.GetImmediate(1);
+                        continue;
+                    case Mnemonic.Lea when dest != Register.None:
+                        if (StackAddress(ins) is long at) registers[dest] = new Value(true, at);
+                        else registers.Remove(dest);
+                        continue;
+                    case Mnemonic.Mov when pending != 0 && ins.IsIPRelativeMemoryOperand && ins.Op0Kind == OpKind.Memory && ins.Op1Register == Register.RAX:
+                        candidates[pending] = candidates.GetValueOrDefault(pending) + 1;
+                        recorded = true;
+                        continue;
+                    case Mnemonic.Call when ins.Op0Kind == OpKind.NearBranch64:
+                        pending = registers.TryGetValue(Register.RCX, out Value arg) && arg.StackRelative ? ins.NearBranchTarget : 0;
+                        registers.Clear();
+                        continue;
+                    case Mnemonic.Call:
+                        pending = 0;
+                        registers.Clear();
+                        continue;
+                }
+                if (dest != Register.None)
+                {
+                    if (dest == Register.RAX) pending = 0;
+                    registers.Remove(dest);
+                }
+            }
+            if (++read >= 4000) break;
+        }
+        if (candidates.Count == 0) return 0;
+        var (target, count) = candidates.MaxBy(c => c.Value);
+        int total = candidates.Values.Sum();
+        return count >= 3 && count * 10 >= total * 9 ? target : 0;
     }
 
     private static string? ReadString(NativeImage image, ulong at, int length, bool allowWide)

@@ -21,7 +21,70 @@ public static class HelperShapes
             found.Add($"{widened} called through a function that only widens arguments");
         if (!NoAccessors && AddArrayAccessors(model, context, code, helpers) is { Count: > 0 } accessors)
             found.Add($"{accessors.Count} array element accessors (" + string.Join(", ", accessors.Take(8).Select(a => $"0x{a:X}")) + (accessors.Count > 8 ? ", ...)" : ")"));
+        if (AddCxxThrow(model, context, code, helpers) is { } cxxThrow)
+            found.Add($"_CxxThrowException at 0x{cxxThrow:X}");
+        if (AddPInvokeResolver(model, context, code, helpers) is { } pinvoke)
+            found.Add($"il2cpp_codegen_resolve at 0x{pinvoke:X}");
         return found.Count == 0 ? null : "shapes:   found by their code: " + string.Join("; ", found);
+    }
+
+    private const uint MsvcEhMagic = 0x19930520;
+    private const uint MsvcEhExceptionCode = 0xE06D7363;
+
+    /// <summary>
+    /// MSVC's _CxxThrowException on Windows x64: a small non-managed function that loads both the C++ EH magic
+    /// constant 0x19930520 and the SEH exception code 0xE06D7363 (into ECX for RaiseException).
+    /// </summary>
+    private static ulong? AddCxxThrow(Il2CppModel model, ModelCodeContext context, CodeIndex code, RuntimeHelpers helpers)
+    {
+        if (model.Image.Os != Rewind.Binary.TargetOs.Windows || helpers.ByAddress.Values.Any(i => i.Kind == HelperKind.CxxThrow))
+            return null;
+        var hits = new HashSet<ulong>();
+        foreach (ulong start in context.FunctionStarts)
+        {
+            if (context.IsManaged(start) || helpers.At(start) != null) continue;
+            if (code.Get(start) is not { Instructions: >= 10 and <= 80, IsThunk: false }) continue;
+            List<Instruction> body = Decode(model, start, 80);
+            bool hasMagic = false, hasCode = false;
+            foreach (Instruction ins in body)
+            {
+                if (ins.Mnemonic != Mnemonic.Mov || ins.OpCount < 2 ||
+                    ins.Op1Kind is not (OpKind.Immediate32 or OpKind.Immediate32to64)) continue;
+                if (ins.Immediate32 == MsvcEhMagic) hasMagic = true;
+                else if (ins.Immediate32 == MsvcEhExceptionCode && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.ECX) hasCode = true;
+            }
+            if (hasMagic && hasCode) hits.Add(start);
+        }
+        if (hits.Count != 1) return null;
+        ulong address = hits.First();
+        var info = new HelperInfo(HelperKind.CxxThrow, 2, true, false, "_CxxThrowException (by its code)");
+        helpers.Add(address, info);
+        foreach (ulong start in context.FunctionStarts)
+            if (!context.IsManaged(start) && helpers.At(start) == null && code.ThunkTarget(start) == address)
+                helpers.Add(start, info);
+        return address;
+    }
+
+    /// <summary>
+    /// Finds il2cpp_codegen_resolve on x64 from P/Invoke declaration wrappers when the signature library missed it,
+    /// so both PInvokeImports and method recovery recognize calls to the resolver.
+    /// </summary>
+    private static ulong? AddPInvokeResolver(Il2CppModel model, ModelCodeContext context, CodeIndex code, RuntimeHelpers helpers)
+    {
+        if (helpers.ByAddress.Values.Any(i => i.Kind == HelperKind.ResolvePInvoke)) return null;
+        var declarations = new List<MethodDef>();
+        foreach (MethodDef method in model.Methods)
+            if ((method.Flags & MethodDef.PInvokeImpl) != 0 && method.Address != 0)
+                declarations.Add(method);
+        if (declarations.Count < 3) return null;
+        ulong address = PInvokeImports.ResolverByUseX64(model.Image, declarations);
+        if (address == 0 || context.IsManaged(address) || helpers.At(address) != null) return null;
+        var info = new HelperInfo(HelperKind.ResolvePInvoke, 1, false, true, "il2cpp_codegen_resolve (by its use)");
+        helpers.Add(address, info);
+        ulong onward = code.ThunkTarget(address);
+        if (onward != 0 && onward != address && !context.IsManaged(onward) && helpers.At(onward) == null)
+            helpers.Add(onward, info);
+        return address;
     }
 
     private static readonly bool NoAccessors = Environment.GetEnvironmentVariable("REWIND_NO_ACCESSOR_SHAPES") != null;

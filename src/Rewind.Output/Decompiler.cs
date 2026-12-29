@@ -22,6 +22,8 @@ public sealed class DecompileOptions
     public Func<AssemblyModel, bool>? Assemblies;
     /// <summary>Also turn the rebuilt assemblies into C# source files.</summary>
     public bool WriteSource = true;
+    /// <summary>Also write a C# project for each assembly with source and a solution of them (see ProjectFiles).</summary>
+    public bool WriteProjects = true;
     /// <summary>
     /// The C# version the source is written in. A game's source compiled with the compiler of its Unity version
     /// (C# 9 for Unity 2021.2 and later), and source that is to go back into such a project must not use anything
@@ -232,6 +234,7 @@ public static class Decompiler
             sw.Restart();
             string sourceDirectory = Path.Combine(options.OutputDirectory, "src");
             NameSanitizer? sanitizer = options.SanitizeNames ? new NameSanitizer(model) : null;
+            var sources = new List<(AssemblyModel Assembly, string Path)>();
             foreach (AssemblyModel asm in model.Assemblies)
             {
                 if (!selected.Contains(asm)) continue;
@@ -239,6 +242,12 @@ public static class Decompiler
                     string.Equals(Path.GetFileNameWithoutExtension(p), Path.GetFileNameWithoutExtension(asm.ImageName), StringComparison.OrdinalIgnoreCase)) ?? "";
                 if (path.Length == 0) continue;
                 WriteSource(path, assemblyDirectory, Path.Combine(sourceDirectory, asm.Name), result, options, sanitizer);
+                sources.Add((asm, path));
+            }
+            if (options.WriteProjects && sources.Count != 0)
+            {
+                string solution = ProjectFiles.Write(model, sources, options.OutputDirectory, sourceDirectory, options.Language);
+                options.Log($"projects: {sources.Count} C# projects and the solution {solution}, to read the source in an IDE");
             }
             if (sanitizer != null)
             {

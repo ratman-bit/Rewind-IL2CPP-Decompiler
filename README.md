@@ -135,6 +135,7 @@ Options:
 | `-o`, `--out <dir>` | where to write the output (default `./rewind-out`) |
 | `--assembly <name>` | only decompile this assembly; repeat it for more than one |
 | `--no-source` | write the rebuilt assemblies only, skip the C# |
+| `--no-projects` | skip the C# project files and the solution |
 | `--csharp <version>` | write source for an older C# version. Unity's own compiler is C# 9 (Unity 2021.2 and later), so source that is to go back into a Unity project needs `--csharp 9` |
 | `--state-machines` | show iterators and async methods as the classes the compiler made of them, instead of `yield return` and `await` |
 | `--sanitize-names` | in the source, write every name that isn't a legal C# identifier as a legal one, and list them in `name-map.tsv` (see below) |
@@ -155,6 +156,7 @@ Running `rewind` with no arguments prints the same list.
 | --- | --- |
 | `assemblies/` | one .NET assembly per original assembly, with every type, member and attribute, and the method bodies Rewind recovered. Each has the original's name, version and public key (`mscorlib, Version=4.0.0.0, PublicKeyToken=b77a5c561934e089`), so what refers to the original finds it; it is not signed |
 | `src/<Assembly>/` | C# source, one file per top-level type, and `__Rewind.cs` (the markers described below) |
+| `<output folder>.slnx`, `src/<Assembly>/<Assembly>.csproj` | a solution with a C# project per assembly, so an IDE can jump from a use to its declaration across the whole game. They are for reading: a whole game's source doesn't build as it is |
 | `recovery-report.tsv` | every method that wasn't fully recovered, and the reason |
 | `name-map.tsv` | only with `--sanitize-names`: each name that was written differently, and what it was written as |
 

@@ -29,6 +29,7 @@ internal static class Program
           --unity <version>      Unity version, when it cannot be detected (e.g. 2022.3.33f1)
           --assembly <name>      decompile: only this assembly (repeatable; default: all)
           --no-source            decompile: write the assemblies only, skip C# source
+          --no-projects          decompile: skip the C# project files and the solution
           --csharp <version>     decompile: write source for this C# version (default: the latest). Unity's own
                                  compiler is C# 9: use 9 for source that is to go back into a Unity project
           --state-machines       decompile: write iterators and async methods as the classes the compiler made of
@@ -50,7 +51,7 @@ internal static class Program
         public bool StateMachines, SanitizeNames;
         public int Threads;
         public List<string> Assemblies = [];
-        public bool Verbose, NoSource;
+        public bool Verbose, NoSource, NoProjects;
     }
 
     private static int Main(string[] args)
@@ -148,6 +149,7 @@ internal static class Program
                     break;
                 case "--assembly": if (Next() is { } name) o.Assemblies.Add(name); break;
                 case "--no-source": o.NoSource = true; break;
+                case "--no-projects": o.NoProjects = true; break;
                 case "-v" or "--verbose": o.Verbose = true; break;
                 default:
                     if (a.StartsWith('-'))
@@ -251,6 +253,7 @@ internal static class Program
         {
             OutputDirectory = outDir,
             WriteSource = !o.NoSource,
+            WriteProjects = !o.NoProjects,
             Log = Console.WriteLine,
         };
         if (o.CSharp != null) options.Language = ParseLanguage(o.CSharp);

@@ -98,6 +98,7 @@ public sealed class X64Lifter : IMachineLifter
     }
 
     // Exception handling: the synthetic blocks and what they stand for.
+    private static readonly bool NoStackFences = Environment.GetEnvironmentVariable("REWIND_NO_STACK_FENCES") != null;
     private static readonly bool NoStaleContinuationStates = Environment.GetEnvironmentVariable("REWIND_NO_STALE_CONTINUATION_STATES") != null;
     private readonly Dictionary<Block, int> _gates = [];
     private readonly Dictionary<Block, (int Region, CxxHandler Handler, List<int> Lost)> _landings = [];
@@ -1786,6 +1787,16 @@ public sealed class X64Lifter : IMachineLifter
 
             case Mnemonic.Add or Mnemonic.Sub or Mnemonic.And or Mnemonic.Or or Mnemonic.Xor:
             {
+                // "lock or dword ptr [rsp], 0" changes nothing: it is how MSVC writes a full memory barrier, which
+                // IL2CPP puts after the read and before the write of a volatile field (il2cpp_codegen_memory_barrier,
+                // pasted in by whole-program optimization). The field says it is volatile; the call of the function is
+                // left out likewise.
+                if (ins.HasLockPrefix && m is Mnemonic.Or or Mnemonic.Add or Mnemonic.Xor && !NoStackFences && ins.Op0Kind == OpKind.Memory &&
+                    ins.MemoryBase == Register.RSP && ins.Op1Kind != OpKind.Register && ins.GetImmediate(1) == 0)
+                {
+                    SetVar(VarFlags, _b.Undef(VT.Flags));
+                    return;
+                }
                 VT type = OperandType(ins, 0);
                 Node? address = ins.Op0Kind == OpKind.Memory || ins.Op1Kind == OpKind.Memory ? Address(ins) : null;
                 // xor r, r and sub r, r are the idiomatic zeroing forms and do not depend on the old value.

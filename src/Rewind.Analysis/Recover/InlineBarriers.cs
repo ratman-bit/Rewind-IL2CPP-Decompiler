@@ -37,9 +37,22 @@ public sealed partial class Normalizer
             for (int side = 0; side < 2; side++)
             {
                 Block entry = guard.Succs[side], join = guard.Succs[1 - side];
+                ShareCopiedEnding(guard, entry, join);
                 HashSet<Block>? region = BarrierRegion(guard, entry, join);
                 if (region == null) continue;
                 if (FlagRead(Resolve(term.In[0])) is { } flag) flags.Add(flag);
+                // (Two markings with one loop between them: this one's way into it goes, the other's stays.)
+                if (region.Any(b => b.Preds.Any(p => !region.Contains(p) && !ReferenceEquals(p, guard))))
+                {
+                    RemoveEdge(guard, entry);
+                    MakeJump(guard, join);
+                    RemoveUnreachable();
+                    for (int i = 0; i < _fn.Blocks.Count; i++) _fn.Blocks[i].Id = i;
+                    DeadCode.Run(_fn);
+                    _result.RegionsRemoved++;
+                    changed = true;
+                    break;
+                }
                 foreach (Block b in region)
                 {
                     foreach (Node n in b.Phis) n.Dead = true;
@@ -63,6 +76,74 @@ public sealed partial class Normalizer
         }
         if (flags.Count != 0) DropFlagArguments(flags);
         return changed;
+    }
+
+    private static readonly bool NoReadBacks = Environment.GetEnvironmentVariable("REWIND_NO_READ_BACKS") != null;
+    private static readonly bool NoSharedMarkings = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_MARKINGS") != null;
+    private static readonly bool NoCopiedEndings = Environment.GetEnvironmentVariable("REWIND_NO_COPIED_ENDINGS") != null;
+
+    /// <summary>
+    /// The last statements of a method, short enough, are copied behind the loop of a marking instead of being jumped
+    /// to ("this.target = t; this.timer = 0;": the way through the marking and the way around it each clear the timer
+    /// and return). Where a block that ends the marking has at its end the very code the way around leads to, node
+    /// for node, it goes on to that code instead: the marking is then all there is on its own way.
+    /// </summary>
+    private void ShareCopiedEnding(Block guard, Block entry, Block join)
+    {
+        if (NoCopiedEndings || join.Phis.Any(p => !p.Dead) || join.Preds.Count != 1 || join.Succs.Count != 0 || join.Scope != guard.Scope) return;
+        List<Node> ending = join.Nodes.Where(n => !n.Dead).ToList();
+        if (ending.Count is < 2 or > 48 || ending[^1].Op is not (Op.Return or Op.TailCall)) return;
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>();
+        work.Push(entry);
+        while (work.Count > 0 && seen.Count <= 8)
+        {
+            Block b = work.Pop();
+            if (ReferenceEquals(b, guard) || ReferenceEquals(b, join) || !seen.Add(b)) continue;
+            foreach (Block next in b.Succs) work.Push(next);
+        }
+        if (work.Count > 0) return;
+        var computed = new HashSet<Node>(seen.SelectMany(b => b.Phis.Concat(b.Nodes)).Where(n => !n.Dead));
+        foreach (Block b in seen)
+        {
+            if (b.Succs.Count != 0 || b.Scope != join.Scope) continue;
+            List<Node> all = b.Nodes.Where(n => !n.Dead).ToList();
+            if (all.Count < ending.Count) continue;
+            List<Node> copy = all.GetRange(all.Count - ending.Count, ending.Count);
+            if (!SameEnding(copy, ending, computed)) continue;
+            foreach (Node n in copy.SkipLast(1)) n.Dead = true;
+            b.Nodes.RemoveAll(n => n.Dead);
+            copy[^1].Aux = null;
+            MakeJump(b, join);
+            join.Preds.Add(b);
+        }
+    }
+
+    /// <summary>Whether two runs of nodes do the same: the same operations on the same values, or on each other's counterparts. (What a return leaves in registers the marking used is nothing.)</summary>
+    private bool SameEnding(List<Node> copy, List<Node> original, HashSet<Node> computed)
+    {
+        var twin = new Dictionary<Node, Node>();
+        for (int i = 0; i < copy.Count; i++)
+        {
+            Node x = copy[i], y = original[i];
+            if (x.Op != y.Op || x.Type != y.Type || x.Imm != y.Imm || x.In.Length != y.In.Length) return false;
+            if (x.Aux is CallInfo a)
+            {
+                if (y.Aux is not CallInfo c || a.Target != c.Target || a.Indirect != c.Indirect || a.Intrinsic != c.Intrinsic || a.Slots.Count != c.Slots.Count) return false;
+            }
+            else if (!Equals(x.Aux, y.Aux)) return false;
+            for (int k = 0; k < x.In.Length; k++)
+            {
+                Node p = Resolve(x.In[k]), q = Resolve(y.In[k]);
+                if (ReferenceEquals(p, q) || SameValue(p, q) || (twin.TryGetValue(p, out Node? other) && ReferenceEquals(other, q))) continue;
+                // A register that still holds what the marking computed, where the way around leaves whatever was in
+                // it: neither is a value of the program (the method returns nothing there).
+                if (x.Op == Op.Return && !twin.ContainsKey(p) && LeftBehind(p, computed)) continue;
+                return false;
+            }
+            twin[x] = y;
+        }
+        return true;
     }
 
     /// <summary>
@@ -104,7 +185,7 @@ public sealed partial class Normalizer
     {
         why = "shape";
         int guardIndex = join.Preds.IndexOf(guard);
-        if (ReferenceEquals(entry, join) || entry.Preds.Count != 1 || guardIndex < 0) { why = $"shape: entry preds {entry.Preds.Count}, guard index {guardIndex}"; return null; }
+        if (ReferenceEquals(entry, join) || (NoSharedMarkings && entry.Preds.Count != 1) || guardIndex < 0) { why = $"shape: entry preds {entry.Preds.Count}, guard index {guardIndex}"; return null; }
         var region = new HashSet<Block>();
         var exits = new List<Node>();
         var work = new Stack<Block>();
@@ -125,9 +206,51 @@ public sealed partial class Normalizer
             foreach (Block next in b.Succs)
                 if (!ReferenceEquals(next, join)) work.Push(next);
         }
-        foreach (Block b in region)
-            foreach (Block p in b.Preds)
-                if (!region.Contains(p) && !(ReferenceEquals(b, entry) && ReferenceEquals(p, guard))) { why = $"shape: {b} entered from {p}"; return null; }
+        // The compiler may give two markings one loop (each works out its own card and jumps to it): other ways in are
+        // no matter, as what counts is what the code does that this guard's way in leads to.
+        if (NoSharedMarkings)
+            foreach (Block b in region)
+                foreach (Block p in b.Preds)
+                    if (!region.Contains(p) && !(ReferenceEquals(b, entry) && ReferenceEquals(p, guard))) { why = $"shape: {b} entered from {p}"; return null; }
+        // What was just stored, read back behind the marking ("return this.calendar ??= Make();": the way without the
+        // marking goes on with the value, the way through it reads the field - which the marking leaves alone).
+        var readBack = new Dictionary<Node, Node>();
+        bool ReadsBack(Node load)
+        {
+            if (NoReadBacks) return false;
+            for (int i = guard.Nodes.Count - 1; i >= 0; i--)
+            {
+                Node s = guard.Nodes[i];
+                if (s.Dead) continue;
+                if (s.Op == Op.Call) return false;
+                if (s.Op != Op.Store) continue;
+                if (!SameValue(Resolve(s.In[0]), Resolve(load.In[0])) || Resolve(s.In[1]).Type != load.Type) return false;
+                readBack[load] = Resolve(s.In[1]);
+                return true;
+            }
+            return false;
+        }
+        // A value merged in the region, as it is on the ways that come by this guard.
+        Node Here(Node v)
+        {
+            for (int depth = 0; depth < 8; depth++)
+            {
+                if (readBack.TryGetValue(v, out Node? stored)) return stored;
+                if (v.Op != Op.Phi || v.Block is not { } home || !region.Contains(home)) return v;
+                Node? one = null;
+                for (int i = 0; i < v.In.Length && i < home.Preds.Count; i++)
+                {
+                    if (!region.Contains(home.Preds[i]) && !ReferenceEquals(home.Preds[i], guard)) continue;
+                    Node input = Resolve(v.In[i]);
+                    if (ReferenceEquals(input, v) || ReferenceEquals(input, one)) continue;
+                    if (one != null) return v;
+                    one = input;
+                }
+                if (one == null) return v;
+                v = one;
+            }
+            return v;
+        }
 
         bool marks = false;
         var defined = new HashSet<Node>();
@@ -143,7 +266,7 @@ public sealed partial class Normalizer
                     case Op.Load:
                         // (Reads may also be of a class's own record: a static field's card is found from the
                         // class's static data, klass->static_fields.)
-                        if (!AtRuntimeData(Resolve(n.In[0]), out _, classData: true)) return null;
+                        if (!AtRuntimeData(Resolve(n.In[0]), out _, classData: true) && !ReadsBack(n)) return null;
                         break;
                     case Op.Store:
                     {
@@ -188,7 +311,7 @@ public sealed partial class Normalizer
             if (phi.Dead || guardIndex >= phi.In.Length) continue;
             Node fromGuard = Resolve(phi.In[guardIndex]);
             for (int i = 0; i < join.Preds.Count && i < phi.In.Length; i++)
-                if (region.Contains(join.Preds[i]) && !LeftBehind(Resolve(phi.In[i]), defined) && !SameValue(Resolve(phi.In[i]), fromGuard)) { why = $"join merge {phi.Type} {phi.Id}: {Resolve(phi.In[i]).Op} {Resolve(phi.In[i]).Id} vs {fromGuard.Op} {fromGuard.Id}, users " + string.Join(",", uses.GetValueOrDefault(phi, []).Select(u => u.Op + "@" + u.Block)); return null; }
+                if (region.Contains(join.Preds[i]) && !SameValue(Here(Resolve(phi.In[i])), fromGuard) && !LeftBehind(Here(Resolve(phi.In[i])), defined)) { why = $"join merge {phi.Type} {phi.Id}: {Resolve(phi.In[i]).Op} {Resolve(phi.In[i]).Id} vs {fromGuard.Op} {fromGuard.Id}, users " + string.Join(",", uses.GetValueOrDefault(phi, []).Select(u => u.Op + "@" + u.Block)); return null; }
         }
         // A copied ending returns what the way around the marking returns: the join must lead straight to a return,
         // and each value returned from the region is the same as the one returned that way, or one the region
@@ -201,7 +324,7 @@ public sealed partial class Normalizer
                 if (ret.In.Length != around.Count) { why = "copied ending: other values"; return null; }
                 for (int i = 0; i < ret.In.Length; i++)
                 {
-                    Node value = Resolve(ret.In[i]);
+                    Node value = Here(Resolve(ret.In[i]));
                     if (!LeftBehind(value, defined) && !SameValue(value, around[i])) { why = $"copied ending: value {i} differs"; return null; }
                 }
             }

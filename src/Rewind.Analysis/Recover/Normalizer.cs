@@ -65,6 +65,7 @@ public sealed partial class Normalizer(ProgramAnalysis program)
         RemoveInitFlagStores();
         AssumeClassesInitialized();
         ApplyReplacements();
+        if (InlineSmallCallees()) ApplyReplacements();
 
         bool changed = true;
         for (int round = 0; changed && round < 16; round++)
@@ -89,6 +90,8 @@ public sealed partial class Normalizer(ProgramAnalysis program)
                 changed = true;
             }
         }
+        if (FoldStringComparisons())
+            for (int round = 0; Structure() && round < 16; round++) { }
         return _result;
     }
 
@@ -340,8 +343,17 @@ public sealed partial class Normalizer(ProgramAnalysis program)
         _result ??= new NormalizeResult();
         _replace.Clear();
         bool changed = true;
-        for (int round = 0; changed && round < 16; round++) changed = Structure();
+        for (int round = 0; changed && round < 16; round++)
+        {
+            changed = Structure();
+            // (A marking whose loop kept a register on the stack is one only once that is gone.)
+            if (!NoLateBarriers) changed |= RemoveInlineBarriers();
+        }
+        if (FoldStringComparisons())
+            for (int round = 0; Structure() && round < 16; round++) { }
     }
+
+    private static readonly bool NoLateBarriers = Environment.GetEnvironmentVariable("REWIND_NO_LATE_BARRIERS") != null;
 
     // ---- value replacement ---------------------------------------------------------------------------------
 

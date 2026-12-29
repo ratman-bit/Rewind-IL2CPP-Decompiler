@@ -19,6 +19,10 @@ public static class PointerInductions
     /// <summary>Where an array's elements begin (64-bit: object header, bounds, length).</summary>
     private const long ArrayData = 32;
 
+    /// <summary>Where a string's characters begin (64-bit: object header, length): nothing else has two-byte elements there.</summary>
+    private const long StringData = 20;
+    private static readonly bool NoStringWalks = Environment.GetEnvironmentVariable("REWIND_NO_STRING_WALKS") != null;
+
     public static bool Run(Function fn)
     {
         if (Disabled || !fn.Params.TryGetValue(fn.Regs.StackPointer, out Node? sp0)) return false;
@@ -33,7 +37,9 @@ public static class PointerInductions
                 if (Parts(init) is not var (holder, index, size, constant)) continue;
                 // (Not stack memory: what is read there is told by other means. And past an array's header: a
                 // reference into elements - a span's - moved on is no object indexed, and is read as it is.)
-                if (Stack(holder, sp0) || constant < ArrayData) continue;
+                if (Stack(holder, sp0)) continue;
+                if (constant < ArrayData && (NoStringWalks || constant < StringData || constant % 2 != 0 || (index != null && size != 2) ||
+                                             steps.Any(s => s is not (null or 0 or 2 or -2)) || !ReadsCharacters(p))) continue;
                 // (An object: an argument, something read from memory, a call's result or a merge of such - not a
                 // number widened or computed, an offset that steps through an array read elsewhere.)
                 if (holder.Op is not (Op.Param or Op.Load or Op.Proj or Op.Phi)) continue;
@@ -110,6 +116,35 @@ public static class PointerInductions
             else return null;
         }
         return holder == null ? null : (holder, index, size, constant);
+    }
+
+    /// <summary>Whether a merged pointer is read through two bytes at a time, right where it points or a few characters on, and used for nothing else but moving on.</summary>
+    private static bool ReadsCharacters(Node p)
+    {
+        if (p.Block is not { } home) return false;
+        bool reads = false;
+        var pointers = new HashSet<Node> { p };
+        var seen = new HashSet<Block>();
+        var work = new Stack<Block>();
+        work.Push(home);
+        while (work.Count > 0 && seen.Count < 256)
+        {
+            Block b = work.Pop();
+            if (!seen.Add(b)) continue;
+            foreach (Node n in b.Nodes)
+            {
+                if (n.Dead) continue;
+                if (n.Op == Op.Add && n.In[1].IsConst && pointers.Contains(n.In[0])) pointers.Add(n);
+                else if (n.Op == Op.Load && pointers.Contains(n.In[0]))
+                {
+                    if (n.Type != VT.I16) return false;
+                    reads = true;
+                }
+                else if (n.Op == Op.Store && pointers.Contains(n.In[0])) return false;
+            }
+            foreach (Block next in b.Succs) work.Push(next);
+        }
+        return reads;
     }
 
     private static bool Stack(Node n, Node sp0)

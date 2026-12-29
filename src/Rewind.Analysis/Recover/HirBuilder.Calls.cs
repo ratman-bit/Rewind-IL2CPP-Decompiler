@@ -1109,6 +1109,9 @@ public sealed partial class HirBuilder
             }
             return;
         }
+        // "lock or [x], 0": nothing changes; a memory barrier, which a volatile field's reads and writes imply.
+        if (!NoInlineInterlocked && info.Intrinsic is "atomic_or" or "atomic_add" or "atomic_xor" or "atomic_sub" && call.In.Length == 2 && call.In[1].IsConstValue(0)) return;
+        if (!NoInlineInterlocked && InterlockedCall(call, info.Intrinsic!)) return;
         HExpr[] args = call.In.Select(Value).ToArray();
         var expr = new HOpaque(info.Intrinsic!, args) { Type = TypeForBits(call.Type) };
         if (info.Intrinsic == "memory_barrier") return; // volatile access marker
@@ -1120,6 +1123,98 @@ public sealed partial class HirBuilder
             _sem[call] = new SVal(new HLocal(t) { Type = t.Type });
         }
         else Emit(new HEval(expr), call.Addr);
+    }
+
+    private static readonly bool NoSharedSetters = Environment.GetEnvironmentVariable("REWIND_NO_SHARED_SETTERS") != null;
+
+    /// <summary>
+    /// A call of a function that only stores its second argument into a field of the first, where no method listed for
+    /// it can be called on that object. The generated C++ sets a field of a reference type through a small function of
+    /// its own (the store and the collector's marking); whole-program optimization keeps one of those with the same
+    /// code, together with the property setters that do just that - so what is called carries the name of some
+    /// property of another class. What it does is the store.
+    /// </summary>
+    private bool SharedSetter(Node call, CallTarget target, MethodDef best, MethodInst? bestInst, bool tail)
+    {
+        if (NoSharedSetters || best.IsStatic || (tail && _abi.Return != ReturnKind.Void) || !_fn.Regs.SharedPositions) return false;
+        if (call.Aux is not CallInfo { Indirect: false, Intrinsic: null } info || IntAt(call, 0) is not { } owner || IntAt(call, 1) is not { } value) return false;
+        TypeSig? held = Peek(owner) switch { SVal v => v.Type, SNewObject o => o.Type, _ => null };
+        if (held == null || !IsReference(held) || held.Key == _object.Key) return false;
+        bool Takes(MethodDef m, MethodInst? inst) => !m.IsStatic && !m.DeclaringType.IsValueType &&
+            (ReferenceEquals(held.Definition, m.DeclaringType) || IsAssignable(held, inst is { ClassArguments.Length: > 0 } ? _m.Sigs.GenericInst(m.DeclaringType, inst.ClassArguments) : m.DeclaringType.Sig));
+        if (target.Methods.Any(m => Takes(m, null)) || target.Insts.Any(i => Takes(i.Method, i))) return false;
+        if (_p.SmallCalleeAt(info.Target) is not { End.Op: Op.Return } setter) return false;
+        Node? first = setter.Function.Params.GetValueOrDefault(setter.Function.Regs.IntArgs[0]), second = setter.Function.Params.GetValueOrDefault(setter.Function.Regs.IntArgs[1]);
+        Node? store = null;
+        foreach (Node n in setter.Nodes)
+            if (n.Op == Op.Store && store == null) store = n;
+            else if (n.Op is not (Op.Add or Op.Trunc)) return false;
+        if (store == null || first == null || second == null) return false;
+        if (store.In[0] is not { Op: Op.Add } at || !ReferenceEquals(at.In[0], first) || !at.In[1].IsConst || at.In[1].Imm < _header) return false;
+        Node given = store.In[1];
+        bool cut = given.Op == Op.Trunc && ReferenceEquals(given.In[0], second);
+        if (!cut && !ReferenceEquals(given, second)) return false;
+        // (The same nodes here, on the call's own arguments.)
+        Node Make(Op op, VT type, params Node[] inputs)
+        {
+            Node n = _fn.NewNode(op, type, call.Block, inputs);
+            n.Addr = call.Addr;
+            return n;
+        }
+        Node offset = Make(Op.Const, VT.I64);
+        offset.Imm = at.In[1].Imm;
+        Node address = Make(Op.Add, VT.I64, owner, offset);
+        if (LocationOf(address, null) is not { Type: not null }) return false;
+        EmitStore(Make(Op.Store, VT.None, address, cut ? Make(Op.Trunc, given.Type, value) : value));
+        if (tail) Emit(VoidTailReturn(), call.Addr);
+        return true;
+    }
+
+    private static readonly bool NoInlineInterlocked = Environment.GetEnvironmentVariable("REWIND_NO_INLINE_INTERLOCKED") != null;
+
+    /// <summary>
+    /// The methods of Interlocked on numbers, pasted in as the one instruction each is: "lock cmpxchg" is
+    /// CompareExchange, "xchg" is Exchange, "lock xadd" is Add - which gives the new value where the instruction
+    /// gives the old one - and "lock inc" and "lock dec" are Increment and Decrement whose result nobody looks at.
+    /// </summary>
+    private bool InterlockedCall(Node call, string intrinsic)
+    {
+        (string name, int count) = intrinsic switch
+        {
+            "atomic_compare_exchange" => ("CompareExchange", 3),
+            "atomic_exchange" => ("Exchange", 2),
+            "atomic_fetch_add" => ("Add", 2),
+            "atomic_inc" => ("Increment", 1),
+            "atomic_dec" => ("Decrement", 1),
+            _ => ("", 0),
+        };
+        if (count == 0 || call.In.Length != count || call.Type is not (VT.I32 or VT.I64 or VT.None)) return false;
+        if (LocationOf(call.In[0], null) is not { Type: { } held } location) return false;
+        // (An enum or an unsigned number is exchanged as the int or long it is kept as.)
+        TypeSig? kept = held is PrimitiveSig p ? p.Element switch
+        {
+            Il2CppTypeEnum.I4 => _int, Il2CppTypeEnum.I8 => _long, Il2CppTypeEnum.I => held, _ => null,
+        } : null;
+        if (kept == null || (call.Type != VT.None && BitsOf(kept) != call.Type.Bits() && !(kept is PrimitiveSig { Element: Il2CppTypeEnum.I } && call.Type == VT.I64))) return false;
+        MethodDef? method = _m.FindType("System.Threading.Interlocked")?.Methods.FirstOrDefault(m =>
+            m.Name == name && m.IsStatic && m.GenericParameters.Length == 0 && m.Parameters.Length == count && m.Parameters[0].Type is ByRefSig { ElementType: var taken } && taken.Key == kept.Key);
+        if (method == null) return false;
+        var arguments = new HExpr[count];
+        arguments[0] = new HAddressOf(location) { Type = _m.Sigs.ByRef(kept) };
+        for (int i = 1; i < count; i++) arguments[i] = ValueFor(call.In[i], kept);
+        var done = new HCall { Method = method, Arguments = arguments, Type = kept };
+        if (call.Type == VT.None || !IsUsed(call))
+        {
+            Emit(new HEval(done), call.Addr);
+            return true;
+        }
+        HVar t = Temp(kept, call.Type);
+        Emit(new HAssign(new HLocal(t) { Type = kept }, done), call.Addr);
+        HExpr result = new HLocal(t) { Type = kept };
+        _sem[call] = new SVal(name != "Add" ? result
+            : arguments[1] is HConst { Value: int or long } step ? new HBinary(HBinaryOp.Add, result, new HConst(step.Value is int n ? -n : -(long)step.Value, kept)) { Type = kept }
+            : new HBinary(HBinaryOp.Sub, result, ValueFor(call.In[1], kept)) { Type = kept });
+        return true;
     }
 
     // ---- managed calls -----------------------------------------------------------------------------------------
@@ -1629,6 +1724,7 @@ public sealed partial class HirBuilder
             Problem("managed call with no candidates");
             return;
         }
+        if (SharedSetter(call, target, best, bestInst, tail)) return;
         // One function that does nothing - a lone "ret", the code of every empty method of the program - and
         // several of those methods fit the call as well as the best: which of them was written cannot be told
         // from the call, and a name guessed for it may be one that does something once the source is compiled
@@ -1827,6 +1923,8 @@ public sealed partial class HirBuilder
         return _writesMemory[address] = writes;
     }
 
+    private static readonly bool NoTypeObjects = Environment.GetEnvironmentVariable("REWIND_NO_TYPE_OBJECTS") != null;
+    private static readonly bool NoMonitorCalls = Environment.GetEnvironmentVariable("REWIND_NO_MONITOR_CALLS") != null;
     private static readonly bool NoInvokerShapes = Environment.GetEnvironmentVariable("REWIND_NO_INVOKER_SHAPES") != null;
     private static readonly bool NoBufferInvokers = Environment.GetEnvironmentVariable("REWIND_NO_BUFFER_INVOKERS") != null;
     private static readonly bool NoGenericInvokerShapes = Environment.GetEnvironmentVariable("REWIND_NO_GENERIC_INVOKERS") != null;
@@ -3555,6 +3653,64 @@ public sealed partial class HirBuilder
             case HelperKind.ThrowInvalidCast:
                 Emit(new HThrow(NewException("System.InvalidCastException")), call.Addr);
                 return;
+            case HelperKind.ThrowOverflow:
+                Emit(new HThrow(NewException("System.OverflowException")), call.Addr);
+                return;
+            case HelperKind.GetArgumentNullException:
+            {
+                // (The name of the argument is a C string of the image.)
+                if (a0 is not { IsConst: true } || _m.Image.TryCString(a0.UImm, 128) is not { } argument || _m.FindType("System.ArgumentNullException") is not { } type) break;
+                MethodDef? ctor = type.Methods.FirstOrDefault(m => m.Name == ".ctor" && !m.IsStatic && m.Parameters.Length == 1 && ReferenceEquals(m.Parameters[0].Type, _string));
+                if (ctor == null) break;
+                FinishCall(call, new HNewObject { Constructor = ctor, Arguments = [new HConst(argument, _string)], Type = type.Sig }, ReturnKind.Integer, _object, tail);
+                return;
+            }
+            case HelperKind.GetArgumentException:
+            {
+                // (argument name, message), either of which may be missing.
+                string? Text(Node? n) => n is { IsConst: true, Imm: not 0 } ? _m.Image.TryCString(n.UImm, 400) : null;
+                if (a0 is not { IsConst: true } || a1 is not { IsConst: true } || Text(a1) is not { } message || _m.FindType("System.ArgumentException") is not { } type) break;
+                string? parameter = Text(a0);
+                if (parameter == null && a0.Imm != 0) break;
+                MethodDef? ctor = type.Methods.FirstOrDefault(m => m.Name == ".ctor" && !m.IsStatic && m.Parameters.Length == (parameter == null ? 1 : 2) && m.Parameters.All(q => ReferenceEquals(q.Type, _string)));
+                if (ctor == null) break;
+                HExpr[] texts = parameter == null ? [new HConst(message, _string)] : [new HConst(message, _string), new HConst(parameter, _string)];
+                FinishCall(call, new HNewObject { Constructor = ctor, Arguments = texts, Type = type.Sig }, ReturnKind.Integer, _object, tail);
+                return;
+            }
+            case HelperKind.TypeGetObject when !NoTypeObjects:
+            {
+                // The Type of a class or of an object, asked of the runtime itself: "typeof(T)" is handed the type's
+                // description, "x.GetType()" the one inside x's class.
+                if (a0 == null) break;
+                HExpr? asked = null;
+                TypeDef? typeClass = _m.FindType("System.Type");
+                if (Eval(a0) is SType { Type: var named } &&
+                    typeClass?.Methods.FirstOrDefault(m => m.Name == "GetTypeFromHandle" && m.IsStatic && m.Parameters.Length == 1) is { } fromHandle)
+                    asked = new HCall { Method = fromHandle, Arguments = [new HTypeExpr(HTypeOp.TypeToken, named, null) { Type = fromHandle.Parameters[0].Type }], Type = typeClass.Sig };
+                else if (a0.Op == Op.Add && a0.In[1].IsConstValue(_p.Klass.ByvalArg) && Eval(a0.In[0]) is SObjKlass { Object: var subject } &&
+                         _object.Definition?.Methods.FirstOrDefault(m => m.Name == "GetType" && !m.IsStatic && m.Parameters.Length == 0) is { } getType)
+                    asked = new HCall { Method = getType, This = ValueFor(subject, _object), Arguments = [], Type = getType.ReturnType };
+                if (asked == null) break;
+                FinishCall(call, asked, ReturnKind.Integer, asked.Type!, tail);
+                return;
+            }
+            case HelperKind.MonitorTryEnter or HelperKind.MonitorExit when !NoMonitorCalls:
+            {
+                // What Monitor.Enter, TryEnter and Exit pass on to, their internal call pasted in: the same call of the
+                // class library ("Enter" is a TryEnter that waits for ever and whose answer nobody looks at).
+                if (a0 == null || _m.FindType("System.Threading.Monitor") is not { } monitor) break;
+                bool enter = helper.Kind == HelperKind.MonitorTryEnter;
+                bool forever = enter && a1 is { IsConst: true } && (uint)a1.UImm == uint.MaxValue;
+                bool answered = enter && Projections(call).TryGetValue(CallResult.IntReturn, out Node? answer) && !answer.Dead && _uses.TryGetValue(answer, out List<Node>? readers) && readers.Any(r => !r.Dead);
+                string wanted = !enter ? "Exit" : forever && !answered && !tail ? "Enter" : "TryEnter";
+                int count = wanted == "TryEnter" ? 2 : 1;
+                MethodDef? callee = monitor.Methods.FirstOrDefault(m => m.Name == wanted && m.IsStatic && m.Parameters.Length == count && ReferenceEquals(m.Parameters[0].Type, _object) &&
+                                                                        (count == 1 || m.Parameters[1].Type.Key == _int.Key));
+                if (callee == null) break;
+                BuildCall(call, callee, [], [], isVirtual: false, tail, null, skipFirst: false);
+                return;
+            }
             case HelperKind.GetOverflowException:
                 FinishCall(call, NewException("System.OverflowException"), ReturnKind.Integer, _object, tail);
                 return;

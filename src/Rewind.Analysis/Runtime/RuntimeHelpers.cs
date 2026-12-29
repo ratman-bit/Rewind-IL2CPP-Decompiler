@@ -104,6 +104,14 @@ public enum HelperKind
     MethodVirtualCallPointer,
     /// <summary>ldexp(x, n) / ldexpf / scalbn / scalbnf: x times two to the n.</summary>
     Ldexp,
+    /// <summary>Exception::GetArgumentNullException(name): the exception, made but not thrown.</summary>
+    GetArgumentNullException,
+    /// <summary>Exception::RaiseOverflowException().</summary>
+    ThrowOverflow,
+    /// <summary>Monitor::TryEnter(object, milliseconds): whether the lock was taken (0xFFFFFFFF: waits until it is).</summary>
+    MonitorTryEnter,
+    /// <summary>Monitor::Exit(object).</summary>
+    MonitorExit,
 }
 
 public sealed record HelperInfo(HelperKind Kind, int IntArgs, bool NoReturn, bool ReturnsValue, string Name)
@@ -170,6 +178,7 @@ public sealed class RuntimeHelpers
         ("il2cpp_codegen_get_array_type_mismatch_exception", HelperKind.GetArrayTypeMismatchException, 0, false, true),
         ("il2cpp_codegen_get_overflow_exception", HelperKind.GetOverflowException, 0, false, true),
         ("il2cpp_codegen_get_argument_exception", HelperKind.GetArgumentException, 2, false, true),
+        ("il2cpp_codegen_get_argument_null_exception", HelperKind.GetArgumentNullException, 1, false, true),
         ("il2cpp_codegen_get_invalid_cast_exception", HelperKind.GetInvalidCastException, 1, false, true),
         ("il2cpp_codegen_get_not_supported_exception", HelperKind.GetNotSupportedException, 1, false, true),
         ("il2cpp_codegen_get_invalid_operation_exception", HelperKind.GetInvalidOperationException, 1, false, true),
@@ -235,6 +244,28 @@ public sealed class RuntimeHelpers
         ["bankers_round"] = (1, true, "Round"), ["bankers_roundf"] = (1, false, "Round"),
     };
 
+    /// <summary>
+    /// The runtime's own functions behind the codegen wrappers and the internal calls. Whole-program optimization
+    /// (the Master configuration) pastes the wrapper into the method, which then calls these directly.
+    /// </summary>
+    private static readonly Dictionary<string, (HelperKind Kind, int Args, bool NoReturn, bool Returns)> InnerFunctions = new(StringComparer.Ordinal)
+    {
+        ["TryEnter@Monitor@vm@il2cpp"] = (HelperKind.MonitorTryEnter, 2, false, true),
+        ["Exit@Monitor@vm@il2cpp"] = (HelperKind.MonitorExit, 1, false, false),
+        ["GetArgumentNullException@Exception@vm@il2cpp"] = (HelperKind.GetArgumentNullException, 1, false, true),
+        ["GetArgumentException@Exception@vm@il2cpp"] = (HelperKind.GetArgumentException, 2, false, true),
+        ["GetOverflowException@Exception@vm@il2cpp"] = (HelperKind.GetOverflowException, 0, false, true),
+        ["GetIndexOutOfRangeException@Exception@vm@il2cpp"] = (HelperKind.GetIndexOutOfRangeException, 0, false, true),
+        ["GetInvalidCastException@Exception@vm@il2cpp"] = (HelperKind.GetInvalidCastException, 1, false, true),
+        ["GetNotSupportedException@Exception@vm@il2cpp"] = (HelperKind.GetNotSupportedException, 1, false, true),
+        ["GetInvalidOperationException@Exception@vm@il2cpp"] = (HelperKind.GetInvalidOperationException, 1, false, true),
+        ["RaiseOverflowException@Exception@vm@il2cpp"] = (HelperKind.ThrowOverflow, 0, true, false),
+        ["RaiseNullReferenceException@Exception@vm@il2cpp"] = (HelperKind.ThrowNullReference, 0, true, false),
+        ["Resolve@PlatformInvoke@vm@il2cpp"] = (HelperKind.ResolvePInvoke, 1, false, true),
+        ["Resolve@InternalCalls@vm@il2cpp"] = (HelperKind.ResolveICall, 1, false, true),
+        ["GetTypeObject@Reflection@vm@il2cpp"] = (HelperKind.TypeGetObject, 1, false, true),
+    };
+
     private static int CountOf(string text, string part)
     {
         int count = 0;
@@ -266,7 +297,10 @@ public sealed class RuntimeHelpers
             if (core.Contains("Constrained", StringComparison.Ordinal)) return new HelperInfo(HelperKind.ConstrainedInvoker, 0, false, true, name);
             if (core.Contains("InterfaceFuncInvoker", StringComparison.Ordinal) || core.Contains("InterfaceActionInvoker", StringComparison.Ordinal))
                 return new HelperInfo(HelperKind.InterfaceInvoker, 0, false, true, name);
-            if (core.Contains("VirtualFuncInvoker", StringComparison.Ordinal) || core.Contains("VirtualActionInvoker", StringComparison.Ordinal))
+            // (Unity 2020 and earlier: VirtFuncInvoker, VirtActionInvoker, GenericVirtFuncInvoker.)
+            if (core.Contains("GenericVirt", StringComparison.Ordinal)) return new HelperInfo(HelperKind.GenericVirtualInvoker, 0, false, true, name);
+            if (core.Contains("VirtualFuncInvoker", StringComparison.Ordinal) || core.Contains("VirtualActionInvoker", StringComparison.Ordinal) ||
+                core.Contains("VirtFuncInvoker", StringComparison.Ordinal) || core.Contains("VirtActionInvoker", StringComparison.Ordinal))
                 return new HelperInfo(HelperKind.VirtualInvoker, 0, false, true, name);
         }
         if (core.StartsWith("pop@?$ExceptionSupportStack", StringComparison.Ordinal)) return new HelperInfo(HelperKind.ExceptionStackPop, 1, false, true, name);
@@ -300,12 +334,15 @@ public sealed class RuntimeHelpers
         // UnBox(object): the null check and Unbox_internal in one, where the compiler kept it a function (Unity 2020).
         // Its overload with a class to check against is something else.
         if (name == "?UnBox@@YAPEAXPEAUIl2CppObject@@@Z") return new HelperInfo(HelperKind.Unbox, 1, false, true, name);
+        if (name == "?UnBox@@YAPEAXPEAUIl2CppObject@@PEAUIl2CppClass@@@Z") return new HelperInfo(HelperKind.UnboxChecked, 2, false, true, name);
         if (core == "il2cpp_codegen_resolve") return new HelperInfo(HelperKind.ResolvePInvoke, 1, false, true, name);
         // The runtime's allocators behind SZArrayNew and il2cpp_codegen_object_new, which whole-program optimized
         // code calls directly once the codegen wrapper is inlined: Array::NewSpecific(klass, length),
         // Object::New(klass) and Object::NewAllocSpecific(klass).
         if (core == "NewSpecific@Array@vm@il2cpp") return new HelperInfo(HelperKind.SzArrayNew, 2, false, true, name);
         if (core is "New@Object@vm@il2cpp" or "NewAllocSpecific@Object@vm@il2cpp") return new HelperInfo(HelperKind.ObjectNew, 1, false, true, name);
+        // The same for the other functions a codegen wrapper or an internal call only passes on to.
+        if (InnerFunctions.TryGetValue(core, out var inner)) return new HelperInfo(inner.Kind, inner.Args, inner.NoReturn, inner.Returns, name);
         if (core is "IsInstClass" or "IsInstSealed") return new HelperInfo(HelperKind.IsInst, 2, false, true, name);
         // (Plain Castclass - any class or interface - is pasted in place by MSVC, but clang keeps it a function.)
         if (core is "CastclassClass" or "CastclassSealed" or "Castclass") return new HelperInfo(HelperKind.CastClass, 2, false, true, name);

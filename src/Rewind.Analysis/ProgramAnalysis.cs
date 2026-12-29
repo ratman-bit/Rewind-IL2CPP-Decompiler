@@ -51,6 +51,31 @@ public sealed class ProgramAnalysis
         });
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, Rewind.Analysis.Recover.SmallCallee?> _smallCallees = new();
+
+    private (ulong, ulong)? _stringEquality;
+
+    /// <summary>The code of "string == string" and of string's own Equals(string) (0 where there is none); null when the program has no such operator.</summary>
+    internal (ulong Operator, ulong Instance)? StringEquality
+    {
+        get
+        {
+            if (_stringEquality is not { } known)
+            {
+                TypeDef? text = Model.FindType("System.String");
+                bool Taken(MethodDef m, int count) => m.Address != 0 && m.Parameters.Length == count && m.Parameters.All(p => ReferenceEquals(p.Type.Definition, text) || p.Type is PrimitiveSig { Element: Rewind.Runtime.Il2CppTypeEnum.String });
+                ulong op = text?.Methods.FirstOrDefault(m => m.Name == "op_Equality" && m.IsStatic && Taken(m, 2))?.Address ?? 0;
+                ulong own = text?.Methods.FirstOrDefault(m => m.Name == "Equals" && !m.IsStatic && Taken(m, 1))?.Address ?? 0;
+                _stringEquality = known = (op, own);
+            }
+            return known.Item1 == 0 ? null : known;
+        }
+    }
+
+    /// <summary>The function at an address when it is no more than a few operations that can stand in the place of a call of it (see SmallCallees.cs); null otherwise.</summary>
+    internal Rewind.Analysis.Recover.SmallCallee? SmallCalleeAt(ulong address) =>
+        _smallCallees.GetOrAdd(address, at => Rewind.Analysis.Recover.Normalizer.ReadSmallCallee(this, at));
+
     /// <summary>
     /// Native functions that implement managed "extern" methods, found from the binary itself: the wrapper
     /// IL2CPP generates for an internal call does nothing but hand its arguments to the implementation, so

@@ -34,6 +34,8 @@ public static class HelperShapes
     /// <summary>
     /// MSVC's _CxxThrowException on Windows x64: a small non-managed function that loads both the C++ EH magic
     /// constant 0x19930520 and the SEH exception code 0xE06D7363 (into ECX for RaiseException).
+    /// Other functions of the C++ runtime have both as well: they compare an exception's code with the one and its
+    /// magic with the other. This one hands the code to RaiseException, which the image imports by name.
     /// </summary>
     private static ulong? AddCxxThrow(Il2CppModel model, ModelCodeContext context, CodeIndex code, RuntimeHelpers helpers)
     {
@@ -45,13 +47,19 @@ public static class HelperShapes
             if (context.IsManaged(start) || helpers.At(start) != null) continue;
             if (code.Get(start) is not { Instructions: >= 10 and <= 80, IsThunk: false }) continue;
             List<Instruction> body = Decode(model, start, 80);
-            bool hasMagic = false, hasCode = false;
+            bool hasMagic = false, hasCode = false, loaded = false;
             foreach (Instruction ins in body)
             {
+                if (loaded && ins.Mnemonic == Mnemonic.Call)
+                {
+                    loaded = false;
+                    hasCode |= ins.IsIPRelativeMemoryOperand && model.Image.ImportSlots.TryGetValue(ins.IPRelativeMemoryAddress, out string? import) &&
+                               import.EndsWith("!RaiseException", StringComparison.OrdinalIgnoreCase);
+                }
                 if (ins.Mnemonic != Mnemonic.Mov || ins.OpCount < 2 ||
                     ins.Op1Kind is not (OpKind.Immediate32 or OpKind.Immediate32to64)) continue;
                 if (ins.Immediate32 == MsvcEhMagic) hasMagic = true;
-                else if (ins.Immediate32 == MsvcEhExceptionCode && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.ECX) hasCode = true;
+                else if (ins.Immediate32 == MsvcEhExceptionCode && ins.Op0Kind == OpKind.Register && ins.Op0Register == Register.ECX) loaded = true;
             }
             if (hasMagic && hasCode) hits.Add(start);
         }

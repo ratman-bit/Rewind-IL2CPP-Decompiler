@@ -215,6 +215,8 @@ internal sealed class SType(TypeSig type) : Sem
 internal sealed class SFieldInfo(FieldDef field) : Sem
 {
     public FieldDef Field = field;
+    /// <summary>The address of the static data the field stands for (an array's or a span's constant bytes), not the field's description.</summary>
+    public bool Data;
 }
 
 /// <summary>Raw address inside the stack frame that has not (yet) been tied to a typed local.</summary>

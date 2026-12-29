@@ -673,7 +673,7 @@ public sealed class BodyEmitter
             if (Own(e.Type) is { } from)
             {
                 if (target != null && !ReferenceEquals(target, from) && target is not (GenericParamSig or ByRefSig or PointerSig) && !target.IsValueType)
-                    _il.Emit(OpCodes.Box, Ref(from));
+                    BoxOwn(e);
                 return;
             }
             if (Own(target) is { } to)
@@ -781,7 +781,19 @@ public sealed class BodyEmitter
             else if (NumberForReference(e, owner)) ReferenceOf(e, owner!);
             else Value(e);
             // A field of a T is a field of the class T is declared to derive from: reached through the box.
-            if (Own(e.Type) is { } open) _il.Emit(OpCodes.Box, Ref(open));
+            BoxOwn(e);
+        }
+
+        private static readonly bool NoUnboxedNulls = Environment.GetEnvironmentVariable("REWIND_NO_UNBOXED_NULLS") != null;
+
+        /// <summary>
+        /// Boxes a T of the method's own that was just pushed, so that it is used as the object it is. (null
+        /// written for one is pushed as an object already: "ldnull; box !T" is no valid IL.)
+        /// </summary>
+        private void BoxOwn(HExpr pushed)
+        {
+            if (!NoUnboxedNulls && pushed is HConst { Value: null }) return;
+            if (Own(pushed.Type) is { } open) _il.Emit(OpCodes.Box, Ref(open));
         }
 
         private static bool IsAddressable(HExpr e) => e is HLocal or HArg or HField or HElement or HDeref;
@@ -1088,10 +1100,10 @@ public sealed class BodyEmitter
             Value(c.Left);
             if (wide && StackBits(c.Left) == 32 && c.Left.Type is PrimitiveSig) _il.Emit(IsUnsigned(c.Left.Type) ? OpCodes.Conv_U8 : OpCodes.Conv_I8);
             // A T is compared (with null, with another reference) as the object it is when boxed.
-            if (Own(c.Left.Type) is { } openLeft) _il.Emit(OpCodes.Box, Ref(openLeft));
+            BoxOwn(c.Left);
             Value(c.Right);
             if (wide && StackBits(c.Right) == 32 && c.Right.Type is PrimitiveSig) _il.Emit(IsUnsigned(c.Right.Type) ? OpCodes.Conv_U8 : OpCodes.Conv_I8);
-            if (Own(c.Right.Type) is { } openRight) _il.Emit(OpCodes.Box, Ref(openRight));
+            BoxOwn(c.Right);
 
             void Not()
             {
@@ -1192,7 +1204,9 @@ public sealed class BodyEmitter
             switch (t.Op)
             {
                 case HTypeOp.Box:
-                    Value(t.Operand!);
+                    // (null boxed as a T: T's nothing, boxed.)
+                    if (t.Operand is HConst { Value: null } && Own(t.Target) != null) Default(t.Target);
+                    else Value(t.Operand!);
                     _il.Emit(OpCodes.Box, type);
                     return;
                 case HTypeOp.UnboxAny:
@@ -1201,7 +1215,7 @@ public sealed class BodyEmitter
                     return;
                 case HTypeOp.IsInst:
                     ObjectOperand(t.Operand!);
-                    if (Own(t.Operand!.Type) is { } tested) _il.Emit(OpCodes.Box, Ref(tested));
+                    BoxOwn(t.Operand!);
                     _il.Emit(OpCodes.Isinst, type);
                     // "x as T": the object, or null, as a T.
                     if (Own(t.Target) != null) _il.Emit(OpCodes.Unbox_Any, type);
@@ -1214,7 +1228,7 @@ public sealed class BodyEmitter
                         return;
                     }
                     Value(t.Operand!);
-                    if (Own(t.Operand!.Type) is { } cast) _il.Emit(OpCodes.Box, Ref(cast));
+                    BoxOwn(t.Operand!);
                     // "(T)x" is a cast where T is a class and an unboxing where it is not: one instruction says both.
                     _il.Emit(Own(t.Target) != null ? OpCodes.Unbox_Any : OpCodes.Castclass, type);
                     return;

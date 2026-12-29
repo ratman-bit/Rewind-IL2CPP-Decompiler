@@ -228,7 +228,7 @@ public sealed partial class HirBuilder
     }
 
     /// <summary>Matches what SingleBits and SingleFromBits build (whichever way): the value whose bits are read as the other type.</summary>
-    private static bool IsReinterpreted(HExpr e, string direct, string reader, out HExpr original)
+    internal static bool IsReinterpreted(HExpr e, string direct, string reader, out HExpr original)
     {
         if (e is HDeref read && read.IsBitCast(out original)) return true;
         original = e;

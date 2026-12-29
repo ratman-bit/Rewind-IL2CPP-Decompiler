@@ -1509,7 +1509,7 @@ public sealed partial class HirBuilder
         return type;
     }
 
-    private static bool IsReference(TypeSig? t) => t switch
+    internal static bool IsReference(TypeSig? t) => t switch
     {
         null => false,
         GenericParamSig own => OwnParameters != null && OwnParameters.Contains(own.Parameter),
@@ -1606,6 +1606,15 @@ public sealed partial class HirBuilder
                 return new HLocal(o.Variable) { Type = o.Type };
             case SType t:
                 return new HTypeExpr(HTypeOp.TypeToken, t.Type, null) { Type = _m.FindType("System.RuntimeTypeHandle")?.Sig };
+            // The same for a field: where several are merged before the one call they are handed to
+            // ("RuntimeHelpers.InitializeArray" after each arm of a switch made its array), each way in gives a token.
+            case SFieldInfo { Data: false } field when !NoFieldTokens:
+                return new HMemberToken { Field = field.Field, Type = _m.FindType("System.RuntimeFieldHandle")?.Sig };
+            // The constant bytes of a "new byte[] { ... }" read in place (a ReadOnlySpan over them): the address of
+            // the static field that has them.
+            case SFieldInfo { Data: true } data when !NoFieldTokens:
+                return new HConv(HConvKind.U, new HAddressOf(new HField { Field = data.Field, DeclaringType = data.Field.DeclaringType.Sig, Type = data.Field.Type })
+                    { Type = _m.Sigs.ByRef(data.Field.Type) }) { Type = _nint };
             case SMethod method:
                 return new HMethodPointer
                 {
@@ -1668,6 +1677,16 @@ public sealed partial class HirBuilder
                 return Site(new HOpaque(s.GetType().Name[1..].ToLowerInvariant()) { Type = TypeForBits(n.Type) }, asData);
         }
     }
+
+    private static readonly bool NoFieldTokens = Environment.GetEnvironmentVariable("REWIND_NO_FIELD_TOKENS") != null;
+
+    /// <summary>The type a token of the program (what "ldtoken" gives) has as a value: the handle struct of a type or of a field. Null for anything else.</summary>
+    private TypeSig? TokenType(Sem? s) => NoFieldTokens ? null : s switch
+    {
+        SFieldInfo { Data: false } => _m.FindType("System.RuntimeFieldHandle")?.Sig,
+        SType => _m.FindType("System.RuntimeTypeHandle")?.Sig,
+        _ => null,
+    };
 
     private HVar Temp(TypeSig? type, VT bits) => _h.NewLocal(type ?? TypeForBits(bits), "t");
 
@@ -1747,6 +1766,11 @@ public sealed partial class HirBuilder
                 if (_sem.TryGetValue(input, out Sem? s) && s is SVal v && v.Type != null)
                 {
                     type = v.Type;
+                    break;
+                }
+                if (TokenType(s ?? (input.Op == Op.SlotValue ? SlotSem(input) : null)) is { } token)
+                {
+                    type = token;
                     break;
                 }
             }
@@ -1906,6 +1930,37 @@ public sealed partial class HirBuilder
             copies.Add(new HAssign(new HLocal(variable) { Type = variable.Type }, Coerce(value, variable.Type)));
         }
         return Sequentialize(copies);
+    }
+
+    private static readonly bool NoNullNumbers = Environment.GetEnvironmentVariable("REWIND_NO_NULL_NUMBERS") != null;
+    private Dictionary<Node, List<Block>>? _nullFrom;
+
+    /// <summary>
+    /// Whether a value is known to be zero where a node stands: the node's block is only reached past the branch
+    /// that found it so. The compiler then uses the register that holds null wherever it wants a 0
+    /// ("if (names == null &amp;&amp; items.Length == 0)" compares the length with the register of names).
+    /// </summary>
+    private bool KnownZeroAt(Node value, Node node)
+    {
+        if (NoNullNumbers || _cfg == null || node.Block is not { } here) return false;
+        if (_nullFrom == null)
+        {
+            _nullFrom = [];
+            foreach (Block from in _fn.Blocks)
+            {
+                if (from.Terminator is not { Op: Op.Branch } term || from.Succs.Count != 2 || term.In[0] is not { Op: Op.CmpEq or Op.CmpNe, In: [var tested, _] }) continue;
+                foreach (Block to in from.Succs)
+                    if (to.Preds.Count == 1 && ZeroOnEdge(from, to, tested))
+                    {
+                        if (!_nullFrom.TryGetValue(tested, out List<Block>? starts)) _nullFrom[tested] = starts = [];
+                        starts.Add(to);
+                    }
+            }
+        }
+        if (!_nullFrom.TryGetValue(value, out List<Block>? places) || !_cfg.IsReachable(here)) return false;
+        foreach (Block start in places)
+            if (_cfg.IsReachable(start) && _cfg.Dominates(start, here)) return true;
+        return false;
     }
 
     /// <summary>True when <paramref name="value"/> is known to be zero along the edge: the branch that leads there tested it.</summary>

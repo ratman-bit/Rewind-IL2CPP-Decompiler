@@ -35,7 +35,7 @@ public sealed partial class HirBuilder
             case UsageKind.Il2CppType: return new SType(usage.Type!);
             case UsageKind.MethodDef: return new SMethod(usage.Method!, null);
             case UsageKind.MethodRef: return new SMethod(usage.Method!, usage.MethodInst);
-            case UsageKind.FieldInfo or UsageKind.FieldRva: return new SFieldInfo(usage.Field!);
+            case UsageKind.FieldInfo or UsageKind.FieldRva: return new SFieldInfo(usage.Field!) { Data = usage.Kind == UsageKind.FieldRva };
             case UsageKind.StringLiteral: return new SVal(new HConst(usage.String ?? "", _string));
             default: return SJunk.Instance;
         }
@@ -1190,7 +1190,7 @@ public sealed partial class HirBuilder
             int known = BitsOf(e.Type);
             // Already no wider than the target: the truncation only drops undefined upper register bits.
             if (known != 0 && known <= to) return v;
-            if (IsReference(e.Type)) return v;
+            if (IsReference(e.Type)) return to is 8 or 16 or 32 && KnownZeroAt(inner, n) ? new SVal(new HConst(0, to switch { 8 => _byte, 16 => _ushort, _ => _int })) : v;
             if (e is HConst) return v;
             // A small struct held in a register: taking its low bytes reads its first field.
             if (e.Type?.Definition is { IsValueType: true, IsEnum: false } && e.Type is not PrimitiveSig)

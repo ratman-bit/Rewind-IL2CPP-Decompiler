@@ -1174,6 +1174,8 @@ public sealed class MethodPipeline
             ConstantTyping.Run(result, _program);
             AddressMerges.Run(result);
         }
+        // A number's stack slot that still holds a reference as well: a variable for each.
+        SlotKinds.Run(result, _program.Model);
         // A bool's stack slot that still holds another number in the last build: read through the bool, that number
         // would come out as 0 or 1.
         if (builder.BoolSlotConflicts.Count != 0 && result.Problems.Count < 64)

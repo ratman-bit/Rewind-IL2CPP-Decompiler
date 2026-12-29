@@ -20,8 +20,22 @@ internal static class FloatBitMoves
     {
         if (Disabled) return 0;
         TypeDef? converter = model.FindType("System.BitConverter");
-        if (converter == null) return 0;
-        MethodDef? Named(string name) => converter.Methods.FirstOrDefault(m => m.Name == name && m.IsStatic && m.Parameters.Length == 1);
+        MethodDef? Named(string name) => converter?.Methods.FirstOrDefault(m => m.Name == name && m.IsStatic && m.Parameters.Length == 1);
+        // The class library Unity 2020 ships has no call for the bits of a float: there the same is said through the
+        // value's bytes, or by reading its own memory as the other type - as HirBuilder.SingleBits, SingleFromBits
+        // and BitCast do.
+        HExpr? Bits(string direct, Il2CppTypeEnum from, string reader, HExpr value, TypeSig target)
+        {
+            if (Named(direct) is { } known) return Call(known, value, target);
+            if (NoBitMoveFallbacks) return null;
+            MethodDef? bytes = reader.Length == 0 ? null : converter?.Methods.FirstOrDefault(m =>
+                m.Name == "GetBytes" && m.IsStatic && m.Parameters is [{ Type: PrimitiveSig { Element: var taken } }] && taken == from);
+            MethodDef? read = bytes == null ? null : converter?.Methods.FirstOrDefault(m =>
+                m.Name == reader && m.IsStatic && m.Parameters is [{ Type: SzArraySig { ElementType: PrimitiveSig { Element: Il2CppTypeEnum.U1 } } }, { Type: PrimitiveSig { Element: Il2CppTypeEnum.I4 } }]);
+            if (bytes != null && read != null)
+                return new HCall { Method = read, Arguments = [Call(bytes, value, bytes.ReturnType)!, new HConst(0, model.Sigs.Primitive(Il2CppTypeEnum.I4))], Type = target };
+            return TypeOf(value) is PrimitiveSig held ? new HDeref(new HAddressOf(value) { Type = model.Sigs.Pointer(held) }) { Type = target } : null;
+        }
         int fixedUp = 0;
         // The value a place of one kind is given from the other kind, moved by its bits; null when there is nothing to do.
         HExpr? Moved(TypeSig? target, HExpr value)
@@ -31,12 +45,14 @@ internal static class FloatBitMoves
             {
                 (Il2CppTypeEnum.R4, Il2CppTypeEnum.I4 or Il2CppTypeEnum.U4) => value is HConst { Value: int or uint } c
                     ? new HConst(BitConverter.Int32BitsToSingle(unchecked((int)Convert.ToInt64(c.Value))), target)
-                    : Undo(value, "SingleToInt32Bits") ?? Call(Named("Int32BitsToSingle"), value, target!),
+                    : Undo(value, "SingleToInt32Bits", "ToInt32", target!) ?? Bits("Int32BitsToSingle", Il2CppTypeEnum.I4, "ToSingle", value, target!),
                 (Il2CppTypeEnum.R8, Il2CppTypeEnum.I8 or Il2CppTypeEnum.U8) => value is HConst { Value: long or ulong } d
                     ? new HConst(BitConverter.Int64BitsToDouble(d.Value is long l ? l : unchecked((long)(ulong)d.Value!)), target)
-                    : Undo(value, "DoubleToInt64Bits") ?? Call(Named("Int64BitsToDouble"), value, target!),
-                (Il2CppTypeEnum.I4, Il2CppTypeEnum.R4) => Undo(value, "Int32BitsToSingle") ?? Call(Named("SingleToInt32Bits"), value, target!),
-                (Il2CppTypeEnum.I8, Il2CppTypeEnum.R8) => Undo(value, "Int64BitsToDouble") ?? Call(Named("DoubleToInt64Bits"), value, target!),
+                    : Undo(value, "DoubleToInt64Bits", "", target!) ?? Bits("Int64BitsToDouble", Il2CppTypeEnum.I8, "", value, target!),
+                (Il2CppTypeEnum.I4 or Il2CppTypeEnum.U4, Il2CppTypeEnum.R4) =>
+                    Undo(value, "Int32BitsToSingle", "ToSingle", target!) ?? Bits("SingleToInt32Bits", Il2CppTypeEnum.R4, "ToInt32", value, target!),
+                (Il2CppTypeEnum.I8 or Il2CppTypeEnum.U8, Il2CppTypeEnum.R8) =>
+                    Undo(value, "Int64BitsToDouble", "", target!) ?? Bits("DoubleToInt64Bits", Il2CppTypeEnum.R8, "", value, target!),
                 _ => null,
             };
             if (moved != null) fixedUp++;
@@ -78,8 +94,11 @@ internal static class FloatBitMoves
         return fixedUp;
     }
 
-    /// <summary>The value a BitConverter call of the given name moves the bits of (the move back undoes it).</summary>
-    private static HExpr? Undo(HExpr e, string name) => e is HCall { Method: { Name: var n, DeclaringType.Name: "BitConverter" }, Arguments: [var inner] } && n == name ? inner : null;
+    private static readonly bool NoBitMoveFallbacks = Environment.GetEnvironmentVariable("REWIND_NO_BIT_MOVE_FALLBACKS") != null;
+
+    /// <summary>The value whose bits an expression reads as another type, whichever way that is written, when it is of the wanted type itself (the move back undoes it).</summary>
+    private static HExpr? Undo(HExpr e, string direct, string reader, TypeSig wanted) =>
+        HirBuilder.IsReinterpreted(e, direct, reader, out HExpr inner) && Element(TypeOf(inner)) is { } had && had == Element(wanted) ? inner : null;
 
     private static HExpr? Call(MethodDef? method, HExpr argument, TypeSig type) =>
         method == null ? null : new HCall { Method = method, Arguments = [argument], Type = type };

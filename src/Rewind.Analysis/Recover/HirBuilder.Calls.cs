@@ -1356,6 +1356,9 @@ public sealed partial class HirBuilder
                 SFrame f when _frameTypes.TryGetValue(f.Offset, out TypeSig? local) => local,
                 // Stack memory nothing has typed yet: the struct that was stored there whole.
                 SFrame f when p.Role == ParamRole.This && StoredStruct(f.Offset) is { } held => held,
+                // A token handed over by itself: the handle struct it is the one word of ("RuntimeFieldHandle ==",
+                // which shares its code with the comparison of every struct of one long).
+                _ when p.Role == ParamRole.Argument => TokenType(s),
                 _ => null,
             };
             if (actual == null) continue;

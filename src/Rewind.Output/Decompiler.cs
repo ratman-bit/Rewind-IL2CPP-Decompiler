@@ -163,6 +163,48 @@ public static class Decompiler
                         report.AppendLine($"failed\t{method.FullName}\t{e.GetType().Name}: {e.Message}");
                     }
                 });
+            // The constructors of base classes that lie in assemblies not asked for, where all they do is fill the
+            // object with constants (or nothing at all): written as what they are. A constructor that calls one
+            // of them may run it first with the same result, which is what C# asks of a constructor - and the
+            // source step tells by the code of the constructor called (ConstructorInitializers.PlaceCalls).
+            int baseBodies = 0;
+            if (selected.Count != model.Assemblies.Length && Environment.GetEnvironmentVariable("REWIND_NO_BASE_CONSTRUCTOR_BODIES") == null)
+            {
+                var seen = new HashSet<TypeDef>();
+                var above = new List<(MethodDef Method, MethodInst? Shared)>();
+                foreach (TypeDef type in model.Types)
+                {
+                    if (!selected.Contains(type.Assembly) || type.IsValueType) continue;
+                    int guard = 0;
+                    for (TypeDef? t = type.BaseType?.Definition; t != null && guard++ < 64 && seen.Add(t); t = t.BaseType?.Definition)
+                    {
+                        if (selected.Contains(t.Assembly)) continue;
+                        foreach (MethodDef m in t.Methods)
+                        {
+                            if (m.Name != ".ctor" || m.IsStatic || !AssemblyEmitter.HasIlBody(m)) continue;
+                            if (t.GenericParameters.Length != 0)
+                            {
+                                if (genericBodies && SharedBody(model, program, m) is { } open) above.Add((m, open));
+                            }
+                            else if (m.Address != 0) above.Add((m, null));
+                        }
+                    }
+                }
+                var pipeline = new MethodPipeline(program);
+                foreach (var (method, shared) in above)
+                {
+                    try
+                    {
+                        if (!pipeline.ConstructorOnlyFills(method)) continue;
+                        HMethod filled = shared is { } open ? pipeline.Recover(open) : pipeline.Recover(method);
+                        if (filled.Problems.Count == 0 && bodies.Emit(method, filled) == null) baseBodies++;
+                    }
+                    catch (Exception)
+                    {
+                        // (It stays the placeholder it was.)
+                    }
+                }
+            }
             if (Environment.GetEnvironmentVariable("REWIND_NO_MARKERS_EVERYWHERE") == null)
                 foreach (var (asm, definition) in emitter.Assemblies)
                     if (selected.Contains(asm))
@@ -172,6 +214,8 @@ public static class Decompiler
             if (result.GenericShared != 0)
                 options.Log($"generic definitions: {result.GenericShared} with a body shared by their reference-type instantiations, {result.GenericClean} of them recovered completely, " +
                             $"{result.GenericWithGaps} with gaps marked in the output");
+            if (baseBodies != 0)
+                options.Log($"note:     {baseBodies} constructors of base classes in other assemblies that only fill the object with constants are written with their bodies (a constructor that calls one is told by it)");
         }
 
         sw.Restart();
@@ -350,7 +394,7 @@ public static class Decompiler
         }
 
         int errors = 0, iteratorsKept = 0, iteratorMethodsKept = 0, lambdaIteratorsKept = 0, closuresKept = 0, storageNamed = 0, hiddenDeclared = 0, hiddenNamed = 0,
-            refLocalsGiven = 0, initializersMoved = 0;
+            refLocalsGiven = 0, initializersMoved = 0, callsPlaced = 0, rawCalls = 0;
         var work = new ConcurrentQueue<(string File, FullTypeName Name)>(types);
         int workers = Math.Max(1, Math.Min(Environment.ProcessorCount, 1 + types.Count / 64));
         var threads = new List<Thread>();
@@ -448,6 +492,8 @@ public static class Decompiler
                         Interlocked.Add(ref hiddenNamed, typesNamed);
                         if (!fieldKeyword) Interlocked.Add(ref storageNamed, backingFields.Apply(tree));
                         Interlocked.Add(ref initializersMoved, ConstructorInitializers.Apply(tree));
+                        Interlocked.Add(ref callsPlaced, ConstructorInitializers.PlaceCalls(tree));
+                        Interlocked.Add(ref rawCalls, RawConstructorCalls.Apply(tree));
                         if (hasMarkers) Interlocked.Add(ref refLocalsGiven, RefLocals.Apply(tree));
                         sanitizer?.Apply(tree);
                         var writer = new StringWriter();
@@ -484,6 +530,10 @@ public static class Decompiler
             log($"note:     {hiddenNamed} types in attributes named by the type itself: the C# decompiler had not found them by the name kept there");
         if (initializersMoved != 0)
             log($"note:     {initializersMoved} initializers that stood in constructors before the base class's constructor call written on their declarations");
+        if (callsPlaced != 0)
+            log($"note:     {callsPlaced} constructors' calls of the base class's constructor that had statements before them written as \": base(...)\": running them first is the same thing there");
+        if (rawCalls != 0)
+            log($"note:     {rawCalls} constructors run on an object that was allocated before are written through reflection (ConstructorInfo.Invoke): C# has no other way to say it (an exception one throws arrives inside a TargetInvocationException)");
         if (refLocalsGiven != 0)
             log($"note:     {refLocalsGiven} \"ref\" variables that are set on more than one way declared as referring to __Rewind.Unset<T>.Value first: C# has no declaration of one without a place");
         if (storageNamed != 0)

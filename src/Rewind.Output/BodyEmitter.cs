@@ -287,7 +287,7 @@ public sealed class BodyEmitter
             {
                 string note = $"{_h.Problems.Count} part(s) of this method were not recovered: " + string.Join("; ", _h.Problems.Distinct().Take(4));
                 if (!NoNoteAfterBase && _method.IsConstructor && !_method.IsStatic && _h.Blocks.Count != 0 && _h.TryRegions.Count == 0)
-                    noteAfter = _h.Blocks[0].Statements.FirstOrDefault(x => x is HEval { Expression: HCall { Method.Name: ".ctor", This: HArg { Index: -1 } } });
+                    noteAfter = _h.Blocks[0].Statements.FirstOrDefault(x => x is HEval { Expression: HCall { Method.Name: ".ctor", This: HArg { Index: -1 } } or HOpaque { Text: "base_constructor", Remark: true } });
                 _pendingNote = note;
                 if (noteAfter == null) EmitNote();
             }

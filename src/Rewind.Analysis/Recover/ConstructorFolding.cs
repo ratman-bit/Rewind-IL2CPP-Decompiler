@@ -154,6 +154,24 @@ internal static partial class ConstructorFolding
             }
     }
 
+    private static readonly bool NoDroppedEmptyConstructors = Environment.GetEnvironmentVariable("REWIND_NO_DROPPED_EMPTY_CONSTRUCTORS") != null;
+
+    /// <summary>
+    /// In the finished method: a constructor that does nothing, called on an object other than the one the method
+    /// is constructing - what is left of a constructor pasted in where its object was made ("o = allocate T;
+    /// object..ctor(o); o.field = x": T's constructor ran its base class's, which is empty, and stored). Nothing
+    /// put the constructor back, so the object stays allocated raw with the stores after it; the call itself does
+    /// nothing, and no C# says it. It goes. (A constructor that does something stays: MarkRawConstructors.)
+    /// </summary>
+    public static void DropEmptyConstructorCalls(HMethod method, MethodPipeline pipeline, ProgramAnalysis program)
+    {
+        if (NoDroppedEmptyConstructors) return;
+        foreach (HBlock block in method.Blocks)
+            block.Statements.RemoveAll(s =>
+                s is HEval { Expression: HCall { Method: { Name: ".ctor", IsStatic: false, DeclaringType.IsValueType: false } called, This: HLocal } call } &&
+                call.Arguments.All(HirBuilder.IsPure) && BaseConstructorCalls.DoesNothing(called, pipeline, program, 0));
+    }
+
     /// <summary>Whether a constructor is called on the object a variable holds (or a variable it is copied into).</summary>
     private static bool RunsConstructorOn(HMethod method, HVar created)
     {

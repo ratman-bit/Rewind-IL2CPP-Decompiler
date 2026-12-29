@@ -37,8 +37,46 @@ internal static class BaseConstructorCalls
         TypeDef owner = ctor.DeclaringType;
         if (Disabled || ctor.Name != ".ctor" || ctor.IsStatic || owner.IsValueType || owner.IsInterface || method.Blocks.Count == 0) return;
         if (owner.BaseType is not { Definition: { } baseType } baseSig) return; // System.Object itself
-        if (CallsConstructor(method, owner, baseType)) return;
+        if (CallsConstructor(method, owner, baseType))
+        {
+            DropLeftOver(method, owner, baseType, pipeline, program);
+            return;
+        }
+        Place(method, owner, baseType, baseSig, pipeline, program);
+        DropLeftOver(method, owner, baseType, pipeline, program);
+    }
 
+    private static readonly bool NoLeftOverCalls = Environment.GetEnvironmentVariable("REWIND_NO_LEFT_OVER_CONSTRUCTOR_CALLS") != null;
+
+    /// <summary>
+    /// The call of a constructor further up than the base class's, made on the object being constructed: the
+    /// last thing left of base constructors pasted in one into the other (each ends by calling the one above
+    /// it). Where that constructor does nothing, the statement does nothing, and there is no C# for it: it goes.
+    /// </summary>
+    private static bool LeftOver(HStmt s, TypeDef owner, TypeDef baseType, MethodPipeline pipeline, ProgramAnalysis program) =>
+        s is HEval { Expression: HCall { Method: { Name: ".ctor" } called, This: HArg { Index: < 0 } } call } &&
+        !ReferenceEquals(called.DeclaringType, owner) && !ReferenceEquals(called.DeclaringType, baseType) && Derives(baseType, called.DeclaringType) &&
+        call.Arguments.All(HirBuilder.IsPure) && DoesNothing(called, pipeline, program, 0);
+
+    private static void DropLeftOver(HMethod method, TypeDef owner, TypeDef baseType, MethodPipeline pipeline, ProgramAnalysis program)
+    {
+        if (NoLeftOverCalls) return;
+        foreach (HBlock block in method.Blocks)
+            block.Statements.RemoveAll(s => LeftOver(s, owner, baseType, pipeline, program));
+    }
+
+    private static bool Derives(TypeDef type, TypeDef ancestor)
+    {
+        int guard = 0;
+        for (TypeDef? t = type; t != null && guard++ < 64; t = t.BaseType?.Definition)
+            if (ReferenceEquals(t, ancestor))
+                return true;
+        return false;
+    }
+
+    private static void Place(HMethod method, TypeDef owner, TypeDef baseType, TypeSig baseSig, MethodPipeline pipeline, ProgramAnalysis program)
+    {
+        MethodDef ctor = method.Method;
         var candidates = new List<(MethodDef Ctor, List<HStmt> Body, bool Nothing)>();
         foreach (MethodDef m in baseType.Methods)
         {
@@ -57,7 +95,16 @@ internal static class BaseConstructorCalls
         // One that does nothing: the one with the fewest parameters.
         if (candidates.Where(c => c.Nothing).OrderBy(c => c.Ctor.Parameters.Length).FirstOrDefault() is { Ctor: { } empty })
         {
-            entry.Insert(AfterInitializers(entry, owner), new HEval(Call(empty, baseSig, owner, new HExpr?[empty.Parameters.Length], program, method)));
+            // (Where the call it ends in is still there - of a constructor further up, that does nothing either -
+            // that is where it ran.)
+            int ran = NoLeftOverCalls ? -1 : entry.FindIndex(s => LeftOver(s, owner, baseType, pipeline, program));
+            var call = new HEval(Call(empty, baseSig, owner, new HExpr?[empty.Parameters.Length], program, method));
+            if (ran >= 0)
+            {
+                call.Address = entry[ran].Address;
+                entry[ran] = call;
+            }
+            else entry.Insert(AfterInitializers(entry, owner), call);
             if (Trace) Console.Error.WriteLine($"[base-ctor] {ctor.FullName}: {empty.FullName} called");
             return;
         }
@@ -187,11 +234,31 @@ internal static class BaseConstructorCalls
     }
 
     /// <summary>Whether a constructor's code does nothing: at most it runs a constructor of its own base class that does nothing either.</summary>
-    private static bool DoesNothing(MethodDef ctor, MethodPipeline pipeline, ProgramAnalysis program, int depth)
+    internal static bool DoesNothing(MethodDef ctor, MethodPipeline pipeline, ProgramAnalysis program, int depth)
     {
         if (depth > 32 || Straight(ctor, pipeline, program) is not { } body) return false;
         foreach (HStmt s in body)
             if (!IsEmptyConstructorCall(s, ctor, pipeline, program, depth)) return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Whether all a constructor's code does is store constants into the object's fields - and run a constructor
+    /// of its base class that does no more than that itself (object's does nothing). Such a constructor looks at
+    /// nothing: not at what it is handed, not at the object. When it runs, among statements that leave those
+    /// fields alone, makes no difference.
+    /// </summary>
+    internal static bool OnlyFills(MethodDef ctor, MethodPipeline pipeline, ProgramAnalysis program, int depth = 0)
+    {
+        if (depth > 32 || ctor.Name != ".ctor" || ctor.IsStatic || ctor.DeclaringType.IsValueType || Straight(ctor, pipeline, program) is not { } body) return false;
+        foreach (HStmt s in body)
+        {
+            if (s is HAssign { Target: HField { Object: HArg { Index: < 0 }, Field.IsStatic: false }, Value: HConst }) continue;
+            if (s is HEval { Expression: HCall { Method: { Name: ".ctor" } called, This: HArg { Index: < 0 } } call } && !ReferenceEquals(called, ctor) &&
+                call.Arguments.All(HirBuilder.IsPure) && OnlyFills(called, pipeline, program, depth + 1))
+                continue;
+            return false;
+        }
         return true;
     }
 
@@ -251,39 +318,94 @@ internal static class BaseConstructorCalls
                 // the first store out of the pasted-in statements.
                 if (!NoOverwrittenStores && wanted is HAssign { Target: HField { Object: HArg { Index: < 0 }, Field: var field }, Value: var first } &&
                     HirBuilder.IsPure(first) && SetAgain(entry, i, field)) continue;
+                // (The same through a property that only stores: "HResult = ..." of an exception class.)
+                if (!NoOverwrittenStores && PropertyStore(wanted, pipeline) is { } property && SetAgain(entry, i, property.Field, pipeline)) continue;
                 ok = false;
                 break;
             }
             if (!ok || matched.Count == 0) continue;
-            // The variables the pasted-in statements set are theirs: nothing else may read them.
-            bool leaks = false;
-            var mine = new HashSet<HVar>(b.Locals.Values);
-            for (int k = 0; k < method.Blocks.Count && !leaks; k++)
-                foreach (HStmt s in method.Blocks[k].Statements.Where((_, n) => k != 0 || !matched.Contains(n)))
-                    FinallyFolding.Visit(s, e => leaks |= e is HLocal { Variable: var v } && mine.Contains(v));
-            if (leaks) continue;
-            // What stands for a parameter is worked out once, where the call is: it must give the same there.
-            var arguments = new HExpr?[candidate.Parameters.Length];
-            foreach (var (index, value) in b.Arguments)
-            {
-                if (index >= arguments.Length || !HirBuilder.IsPure(value)) { ok = false; break; }
-                bool own = false;
-                FinallyFolding.Visit(value, e => own |= e is HLocal { Variable: var v } && mine.Contains(v));
-                if (own) { ok = false; break; }
-                arguments[index] = value;
-            }
-            if (!ok) continue;
-            // (Set again between the first and the last matched statement: not the same value at the call.)
-            var changed = new HashSet<HVar>();
-            for (int k = matched[0]; k <= matched[^1]; k++)
-                if (entry[k] is HAssign { Target: HLocal { Variable: var set } }) changed.Add(set);
-            bool moved = false;
-            foreach (HExpr? a in arguments)
-                if (a != null) FinallyFolding.Visit(a, e => moved |= e is HLocal { Variable: var v } && changed.Contains(v) || e is HArg { Index: >= 0 } && ChangedArgument(entry, matched, e));
-            if (moved) continue;
-            return (matched, arguments);
+            if (Settled(method, entry, candidate, b, matched) is { } arguments) return (matched, arguments);
         }
-        return null;
+        return NoShuffledStores ? null : Shuffled(method, entry, body, candidate, pipeline, program);
+    }
+
+    private static readonly bool NoShuffledStores = Environment.GetEnvironmentVariable("REWIND_NO_SHUFFLED_BASE_STORES") != null;
+
+    /// <summary>
+    /// The statements of a base constructor that only fills the object - plain stores into its fields, and at
+    /// most the call of a constructor that does nothing - found in the first block in another order. The
+    /// compiler writes stores into an object nothing else can see yet in whatever order suits it ("color" before
+    /// "width" in one constructor, after it in the one it was pasted into). Each of them is looked for by
+    /// what it stores to; from the first found to the last, anything else standing there must be a plain store
+    /// into a field of the class itself (the same goes for those: where they stand cannot be told from outside).
+    /// </summary>
+    private static (List<int> Matched, HExpr?[] Arguments)? Shuffled(HMethod method, List<HStmt> entry, List<HStmt> body, MethodDef candidate,
+        MethodPipeline pipeline, ProgramAnalysis program)
+    {
+        TypeDef owner = method.Method.DeclaringType;
+        bool Fills(HStmt s) => s is HAssign { Target: HField { Object: HArg { Index: < 0 }, Field.IsStatic: false }, Value: var v } && Plain(v, pipeline);
+        if (!body.All(s => Fills(s) || IsEmptyConstructorCall(s, candidate, pipeline, program, 0)) || !body.Any(Fills)) return null;
+        Bindings b = new();
+        var used = new HashSet<int>();
+        foreach (HStmt wanted in body)
+        {
+            int found = -1;
+            for (int i = 0; i < entry.Count && found < 0; i++)
+            {
+                if (used.Contains(i) || (wanted is HAssign && !Fills(entry[i]))) continue;
+                Bindings trial = b.Copy();
+                if (!SameStatement(wanted, entry[i], trial)) continue;
+                b = trial;
+                found = i;
+            }
+            if (found >= 0) used.Add(found);
+            else if (!IsEmptyConstructorCall(wanted, candidate, pipeline, program, 0)) return null;
+        }
+        if (used.Count == 0) return null;
+        List<int> matched = [.. used.Order()];
+        for (int i = matched[0]; i <= matched[^1]; i++)
+            if (!used.Contains(i) && !(entry[i] is HAssign { Target: HField { Object: HArg { Index: < 0 }, Field: var field }, Value: var value } &&
+                                       ReferenceEquals(field.DeclaringType, owner) && !field.IsStatic && Plain(value, pipeline)))
+                return null;
+        return Settled(method, entry, candidate, b, matched) is { } arguments ? (matched, arguments) : null;
+    }
+
+    /// <summary>What a store only computes: a plain value, or a struct written out from plain values by a constructor that does nothing but store them.</summary>
+    private static bool Plain(HExpr value, MethodPipeline pipeline) =>
+        HirBuilder.IsPure(value) ||
+        (value is HNewObject { Type.IsValueType: true } made && made.Arguments.All(a => Plain(a, pipeline)) && StructFolding.OnlyStores(made.Constructor, made.Type, pipeline));
+
+    /// <summary>
+    /// What stands for each parameter of the base constructor whose statements were found (null for one never
+    /// read), when that holds where the call goes; null when it does not.
+    /// </summary>
+    private static HExpr?[]? Settled(HMethod method, List<HStmt> entry, MethodDef candidate, Bindings b, List<int> matched)
+    {
+        // The variables the pasted-in statements set are theirs: nothing else may read them.
+        bool leaks = false;
+        var mine = new HashSet<HVar>(b.Locals.Values);
+        for (int k = 0; k < method.Blocks.Count && !leaks; k++)
+            foreach (HStmt s in method.Blocks[k].Statements.Where((_, n) => k != 0 || !matched.Contains(n)))
+                FinallyFolding.Visit(s, e => leaks |= e is HLocal { Variable: var v } && mine.Contains(v));
+        if (leaks) return null;
+        // What stands for a parameter is worked out once, where the call is: it must give the same there.
+        var arguments = new HExpr?[candidate.Parameters.Length];
+        foreach (var (index, value) in b.Arguments)
+        {
+            if (index >= arguments.Length || !HirBuilder.IsPure(value)) return null;
+            bool own = false;
+            FinallyFolding.Visit(value, e => own |= e is HLocal { Variable: var v } && mine.Contains(v));
+            if (own) return null;
+            arguments[index] = value;
+        }
+        // (Set again between the first and the last matched statement: not the same value at the call.)
+        var changed = new HashSet<HVar>();
+        for (int k = matched[0]; k <= matched[^1]; k++)
+            if (entry[k] is HAssign { Target: HLocal { Variable: var set } }) changed.Add(set);
+        bool moved = false;
+        foreach (HExpr? a in arguments)
+            if (a != null) FinallyFolding.Visit(a, e => moved |= e is HLocal { Variable: var v } && changed.Contains(v) || e is HArg { Index: >= 0 } && ChangedArgument(entry, matched, e));
+        return moved ? null : arguments;
     }
 
     private static readonly bool NoOverwrittenStores = Environment.GetEnvironmentVariable("REWIND_NO_OVERWRITTEN_BASE_STORES") != null;
@@ -294,6 +416,33 @@ internal static class BaseConstructorCalls
         for (int k = at; k < entry.Count; k++)
         {
             if (entry[k] is not HAssign { Target: HField { Object: HArg { Index: < 0 }, Field: var set }, Value: var value } || !HirBuilder.IsPure(value)) return false;
+            bool reads = false;
+            FinallyFolding.Visit(value, e => reads |= e is HField { Field: var read } && ReferenceEquals(read, field));
+            if (reads) return false;
+            if (ReferenceEquals(set, field)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>"this.Property = value" for a setter that only stores what it is given into a field, and a value that only computes: the field and the value.</summary>
+    private static (FieldDef Field, HExpr Value)? PropertyStore(HStmt s, MethodPipeline pipeline)
+    {
+        if (s is not HEval { Expression: HCall { Method: { IsStatic: false } setter, This: HArg { Index: < 0 }, Arguments: [{ } value] } } ||
+            !setter.Name.StartsWith("set_", StringComparison.Ordinal) || !HirBuilder.IsPure(value)) return null;
+        return pipeline.CoreBody(setter) is { Blocks: [{ Statements: [HAssign { Target: HField { Object: HArg { Index: < 0 }, Field: { IsStatic: false } field }, Value: HArg { Index: 0 } }, HReturn] }] }
+            ? (field, value) : null;
+    }
+
+    /// <summary>SetAgain where the object's fields may be stored to through such properties.</summary>
+    private static bool SetAgain(List<HStmt> entry, int at, FieldDef field, MethodPipeline pipeline)
+    {
+        for (int k = at; k < entry.Count; k++)
+        {
+            FieldDef set;
+            HExpr value;
+            if (PropertyStore(entry[k], pipeline) is { } property) (set, value) = property;
+            else if (entry[k] is HAssign { Target: HField { Object: HArg { Index: < 0 }, Field: var stored }, Value: var plain } && HirBuilder.IsPure(plain)) (set, value) = (stored, plain);
+            else return false;
             bool reads = false;
             FinallyFolding.Visit(value, e => reads |= e is HField { Field: var read } && ReferenceEquals(read, field));
             if (reads) return false;

@@ -262,6 +262,8 @@ internal sealed class SNewObject(TypeSig type, HVar variable) : Sem
     public TypeSig Type = type;
     public HVar Variable = variable;
     public bool Constructed;
+    /// <summary>The calls of a constructor made on the object so far (HirBuilder.MayConstruct: no second one follows on the same way).</summary>
+    public List<Node> ConstructorCalls = [];
     /// <summary>The statement that stands for the bare allocation until a constructor call replaces it.</summary>
     public HAssign? Allocation;
     /// <summary>

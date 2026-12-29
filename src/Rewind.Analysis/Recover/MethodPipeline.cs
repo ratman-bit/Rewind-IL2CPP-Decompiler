@@ -719,6 +719,7 @@ public sealed class MethodPipeline
         if (PrivateUnionMembers.Run(result, _program) && !NoStructsAgain) StructFolding.Run(result, _program, this);
         HiddenImplementations.Run(result, _program);
         BaseConstructorCalls.Run(result, this, _program);
+        ConstructorFolding.DropEmptyConstructorCalls(result, this, _program);
         ConstructorFolding.MarkRawConstructors(result);
         InitializerOrder.Run(result);
         UnsetLocals.Run(result);
@@ -992,6 +993,13 @@ public sealed class MethodPipeline
                 : null;
         });
     }
+
+    /// <summary>
+    /// Whether a constructor of a class only stores constants into the object's fields and runs a constructor of
+    /// the base class that does no more (see BaseConstructorCalls.OnlyFills): one a constructor that calls it
+    /// may run before or after its own stores, with the same result.
+    /// </summary>
+    public bool ConstructorOnlyFills(MethodDef constructor) => BaseConstructorCalls.OnlyFills(constructor, this, _program);
 
     /// <summary>
     /// The recovered statements of a method as they stand before accessors are put back into them - what code

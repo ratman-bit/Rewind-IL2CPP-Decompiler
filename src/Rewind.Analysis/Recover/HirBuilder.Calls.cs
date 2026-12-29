@@ -1326,6 +1326,15 @@ public sealed partial class HirBuilder
             if (p.Role == ParamRole.This && !NoFreshReceivers && !_baseConstructorCalled && _method.Name == ".ctor" && !_method.IsStatic &&
                 !_method.DeclaringType.IsValueType && method.Name != ".ctor" && s is SVal { Expr: HArg { Index: -1 } })
                 score -= 40;
+            // A constructor runs on an object once, as the object is made: on a fresh allocation, or on the
+            // object a constructor is making. Called on anything else - an argument, what a field holds or a
+            // call gave, an object a constructor has run on already - it is not what was written: an empty
+            // constructor shares its code with every other empty method, and one of those is meant
+            // ("GC.KeepAlive(x)" is a call of that code with x where a method's object goes). The same holds
+            // for a finalizer, which only the finalizer of a derived class calls, on its own object.
+            if (p.Role == ParamRole.This && !NoImpossibleConstructors && !method.IsStatic && !method.DeclaringType.IsValueType &&
+                (method.Name == ".ctor" ? !MayConstruct(call, node, s, method) : IsFinalizer(method) && !(IsFinalizer(_method) && s is SVal { Expr: HArg { Index: -1 } })))
+                score -= 60;
             // The first thing run on a freshly allocated object is a constructor of its class or of a class it
             // derives from ("new T()", or T's constructor pasted in and its base constructor called). An empty
             // constructor shares its code with every other empty method - a Dispose that does nothing, say - and
@@ -1433,6 +1442,50 @@ public sealed partial class HirBuilder
     private static readonly bool NoReturnedResults = Environment.GetEnvironmentVariable("REWIND_NO_RETURNED_RESULTS") != null;
     private static readonly bool NoNullDescriptors = Environment.GetEnvironmentVariable("REWIND_NO_NULL_DESCRIPTORS") != null;
     private static readonly bool NoFreshReceivers = Environment.GetEnvironmentVariable("REWIND_NO_FRESH_RECEIVERS") != null;
+    private static readonly bool NoImpossibleConstructors = Environment.GetEnvironmentVariable("REWIND_NO_IMPOSSIBLE_CONSTRUCTORS") != null;
+
+    /// <summary>"Finalize()", what a destructor is compiled to: no code calls it but the finalizer of a derived class.</summary>
+    private static bool IsFinalizer(MethodDef method) =>
+        method.Name == "Finalize" && !method.IsStatic && method.IsVirtual && method.Parameters.Length == 0 && method.ReturnType.IsVoid;
+
+    /// <summary>
+    /// Whether a constructor of a class can be what is called on a value: a fresh allocation no constructor has run
+    /// on yet on the way to the call, the method's own object while the method is a constructor of that class or
+    /// of one derived from it, or a merged value an allocation flows into (the object made on each way to one
+    /// call, see ConstructorFolding.Merged).
+    /// </summary>
+    private bool MayConstruct(Node call, Node receiver, Sem s, MethodDef constructor)
+    {
+        switch (s)
+        {
+            case SNewObject fresh:
+                foreach (Node earlier in fresh.ConstructorCalls)
+                {
+                    if (ReferenceEquals(earlier, call) || earlier.Block is not { } at || call.Block is not { } here) continue;
+                    if (ReferenceEquals(at, here) ? at.Nodes.IndexOf(earlier) < here.Nodes.IndexOf(call) : _cfg != null && _cfg.IsReachable(at) && _cfg.Dominates(at, here)) return false;
+                }
+                return true;
+            case SVal { Expr: HArg { Index: -1 } }:
+                return _method.Name == ".ctor" && !_method.IsStatic && Derives(_method.DeclaringType, constructor.DeclaringType);
+            case SVal { Expr: HLocal }:
+                return AllocationFlowsInto(receiver, 0);
+            default:
+                return false;
+        }
+    }
+
+    /// <summary>Whether a merged value takes a fresh allocation on one of its ways in (through other merges too).</summary>
+    private bool AllocationFlowsInto(Node node, int depth)
+    {
+        if (node.Op != Op.Phi || depth > 4) return false;
+        foreach (Node input in node.In)
+        {
+            if (ReferenceEquals(input, node)) continue;
+            if (_sem.TryGetValue(input, out Sem? s) && s is SNewObject) return true;
+            if (input.Op == Op.Phi && AllocationFlowsInto(input, depth + 1)) return true;
+        }
+        return false;
+    }
 
     /// <summary>Whether <paramref name="type"/> is <paramref name="ancestor"/> or derives from it.</summary>
     private static bool Derives(TypeDef type, TypeDef ancestor)
@@ -1506,15 +1559,51 @@ public sealed partial class HirBuilder
         return _resultPlaces[call] = type;
     }
 
+    private static readonly bool NoUntoldEmptyCalls = Environment.GetEnvironmentVariable("REWIND_NO_UNTOLD_EMPTY_CALLS") != null;
+    internal const string UntoldEmptyCall = "a call of code that does nothing is left out: several empty methods share that code and fit the call equally";
+
+    /// <summary>
+    /// Whether two methods that share their code come out as the same call where one is written for the other:
+    /// one method under one name with the same parameters, declared along one line of classes ("base.Render()"
+    /// is the nearest of them whichever is named), or constructors along one line of classes.
+    /// </summary>
+    private static bool WrittenAlike(MethodDef a, MethodDef b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a.IsStatic || b.IsStatic || a.Name != b.Name || a.Parameters.Length != b.Parameters.Length) return false;
+        for (int i = 0; i < a.Parameters.Length; i++)
+            if (a.Parameters[i].Type.Key != b.Parameters[i].Type.Key)
+                return false;
+        return Derives(a.DeclaringType, b.DeclaringType) || Derives(b.DeclaringType, a.DeclaringType);
+    }
+
+    /// <summary>
+    /// Whether the value in the place of a call's object was checked for null just before the call - in the
+    /// block that leads to it, or earlier in its own (IL2CPP checks the object of every instance call there,
+    /// all but "this").
+    /// </summary>
+    private bool ObjectCheckedBefore(Node call)
+    {
+        if (IntAt(call, 0) is not { } first) return false;
+        foreach (var (checkedObject, guard, next, at) in _l.Normalization.NullChecks)
+            if (ReferenceEquals(checkedObject, first) && (ReferenceEquals(next, call.Block) || (ReferenceEquals(guard, call.Block) && at < call.Addr)))
+                return true;
+        return false;
+    }
+
+    private static readonly bool ChoiceTrace = Environment.GetEnvironmentVariable("REWIND_CHOICE_TRACE") != null;
+
     private void EmitManagedCall(Node call, CallTarget target, bool tail)
     {
         MethodDef? best = null;
         MethodInst? bestInst = null;
         int bestScore = int.MinValue;
         var ties = new List<MethodDef>();
+        List<(int Score, MethodDef Method)>? traced = ChoiceTrace ? [] : null;
         void Consider(MethodDef m, MethodInst? inst)
         {
             int score = Score(call, m, inst?.ClassArguments ?? [], inst?.MethodArguments ?? [], inst);
+            traced?.Add((score, m));
             if (score > bestScore)
             {
                 bestScore = score;
@@ -1526,9 +1615,42 @@ public sealed partial class HirBuilder
         }
         foreach (MethodDef m in target.Methods) Consider(m, null);
         foreach (MethodInst inst in target.Insts) Consider(inst.Method, inst);
+        if (traced is { Count: > 1 } && _peeking == 0)
+        {
+            Console.Error.WriteLine($"[choice] {_method.FullName} @0x{call.Addr:X}: {traced.Count} methods share the code");
+            foreach (var (score, m) in traced.OrderByDescending(t => t.Score).Take(12))
+                Console.Error.WriteLine($"[choice]   {score,5}  {(m.IsStatic ? "static " : "")}{m.FullName}({string.Join(", ", m.Parameters.Select(q => q.Type.ShortName))})");
+        }
         if (best == null)
         {
             Problem("managed call with no candidates");
+            return;
+        }
+        // One function that does nothing - a lone "ret", the code of every empty method of the program - and
+        // several of those methods fit the call as well as the best: which of them was written cannot be told
+        // from the call, and a name guessed for it may be one that does something once the source is compiled
+        // again (a virtual method the object's class overrides). What the call does is certain: nothing. So
+        // nothing is written for it. (Not where the value in the object's place was checked for null just
+        // before: that check is an instance call's own, and whichever method is written keeps it.)
+        // (A constructor that fits is one where a constructor runs - the object just allocated, or the one a
+        // constructor is making: that it runs there is certain, and which of an empty line of them is the same.)
+        if (!NoUntoldEmptyCalls && ties.Count != 0 && best.Name != ".ctor" && (!tail || _abi.Return == ReturnKind.Void) &&
+            call.Aux is CallInfo { Indirect: false, Intrinsic: null } nothing && DoesNothing(nothing.Target) &&
+            ties.Any(t => !WrittenAlike(t, best)) && !ObjectCheckedBefore(call))
+        {
+            ChosenCalls[call] = (best, _p.Abi.For(best, bestInst?.ClassArguments ?? [], bestInst?.MethodArguments ?? []), 0);
+            if (!_h.Notes.Contains(UntoldEmptyCall)) _h.Notes.Add(UntoldEmptyCall);
+            // What the call was handed and nothing else reads would have been written inside it: a call among
+            // those still runs, where it stood.
+            foreach (Node input in call.In)
+            {
+                if (input.Dead || _materialize.Contains(input) || !_uses.TryGetValue(input, out List<Node>? readers) || readers.Count != 1) continue;
+                if (Eval(input) is not SVal { Expr: { } effect } || IsPure(effect)) continue;
+                // (Only the call: a conversion of a value nobody takes does nothing - unless it is one that checks and throws.)
+                while (effect is HConv { Kind: < HConvKind.OvfI1 } conversion) effect = conversion.Operand;
+                Emit(new HEval(effect), call.Addr);
+            }
+            if (tail) Emit(VoidTailReturn(), call.Addr);
             return;
         }
         // One function that only gives a constant, and it is the code of methods of several return types
@@ -2196,6 +2318,7 @@ public sealed partial class HirBuilder
             // A second constructor call on an allocation one already claimed: one allocation, a call on each arm.
             if (fresh.Constructed) fresh.Shared = true;
             fresh.Constructed = true;
+            if (!fresh.ConstructorCalls.Contains(call)) fresh.ConstructorCalls.Add(call);
             bool inlined = false;
             if (fresh.Type.Definition is { } allocated && !ReferenceEquals(allocated, method.DeclaringType))
             {

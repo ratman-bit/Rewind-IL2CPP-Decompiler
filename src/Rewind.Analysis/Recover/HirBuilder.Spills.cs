@@ -195,6 +195,26 @@ public sealed partial class HirBuilder
         return _emptyFunctions[address] = empty;
     }
 
+    /// <summary>
+    /// EmptyFunction on either kind of machine: on ARM64 a lone "ret", after the landing pad or the padding a
+    /// function may start with.
+    /// </summary>
+    private bool DoesNothing(ulong address)
+    {
+        if (address == 0) return false;
+        if (_p.Context.Image.Arch != Rewind.Binary.CpuArch.Arm64) return EmptyFunction(address);
+        if (_emptyFunctions.TryGetValue(address, out bool known)) return known;
+        bool empty = false;
+        for (int i = 0; i < 3; i++)
+        {
+            if (!_p.Context.Image.TrySpan(address + (ulong)(4 * i), 4, out ReadOnlySpan<byte> bytes)) break;
+            uint word = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+            if (word == 0xD65F03C0) { empty = true; break; }                 // ret
+            if (word != 0xD503201F && (word & 0xFFFFFF3F) != 0xD503241F) break; // nop, bti
+        }
+        return _emptyFunctions[address] = empty;
+    }
+
     /// <summary>How many bytes follow stack offset <paramref name="at"/> in the stack object it lies in (256 when it lies in none).</summary>
     private int RestOfObject(int at)
     {

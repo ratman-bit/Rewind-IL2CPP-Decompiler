@@ -892,7 +892,10 @@ public sealed partial class HirBuilder
         // of them what is called.
         if (!NoSharedGenerics && !tail && _p.Code.Get(info.Target) is { Instructions: 1 } && IntAt(call, 0) is { } first && FieldRecordShaped(first) &&
             Peek(first) is SClassField) return;
-        if (!target.IsManaged && target.Helper == null && InvokerShape(info.Target) is { } invoker)
+        // (Named by a library as an invoker, but with no slot number first: one that returns a struct is handed the
+        // address it goes to before that. The name is the same for both; the code tells.)
+        bool shifted = target.Helper is { Kind: HelperKind.InterfaceInvoker or HelperKind.VirtualInvoker, BufferFirst: false } && IntAt(call, 0) is not { IsConst: true } && IntAt(call, 1) is { IsConst: true };
+        if (!target.IsManaged && (target.Helper == null || shifted) && InvokerShape(info.Target) is { } invoker && (!shifted || invoker.BufferFirst))
         {
             EmitHelperCall(call, invoker, tail);
             return;

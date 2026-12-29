@@ -99,6 +99,15 @@ public static class Decompiler
                 }
                 else if (method.Address != 0) work.Add((method, null));
             }
+            // (Most of the time a big game takes goes by here: said how far it is.)
+            int told = 0;
+            void Progress(int done)
+            {
+                int tenth = (int)(10L * done / Math.Max(1, work.Count));
+                if (work.Count < 5000 || tenth <= told || tenth >= 10) return;
+                told = tenth;
+                options.Log($"progress: {tenth * 10}% of the methods recovered ({done} of {work.Count}, {sw.Elapsed.TotalSeconds:F0} s)");
+            }
             // Recovered on several threads; written into the assemblies, counted and reported here, one after
             // the other in the order of the methods, so that the output does not depend on the threads.
             RecoveryThreads.Run(program, work.Count, options.Threads,
@@ -115,6 +124,7 @@ public static class Decompiler
                 },
                 (i, recovered) =>
                 {
+                    Progress(i);
                     MethodDef method = work[i].Method;
                     if (work[i].Shared != null)
                     {
@@ -164,7 +174,7 @@ public static class Decompiler
                         result.Crashed++;
                         report.AppendLine($"failed\t{method.FullName}\t{e.GetType().Name}: {e.Message}");
                     }
-                });
+                }, i => work[i].Method.FullName);
             // The constructors of base classes that lie in assemblies not asked for, where all they do is fill the
             // object with constants (or nothing at all): written as what they are. A constructor that calls one
             // of them may run it first with the same result, which is what C# asks of a constructor - and the

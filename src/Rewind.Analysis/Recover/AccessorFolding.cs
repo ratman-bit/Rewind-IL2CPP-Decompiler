@@ -391,9 +391,11 @@ public static class AccessorFolding
 
         // The parts of a struct-typed field of a struct written one by one ("bounds.m_Extents.x = ..."), where the
         // field is a property with a setter that only stores it: the property, given a copy with those parts.
-        static bool Same(HExpr a, HExpr b) => (a, b) switch
+        static bool Same(HExpr a, HExpr b) => ReferenceEquals(a, b) || (a, b) switch
         {
             (HLocal x, HLocal y) => ReferenceEquals(x.Variable, y.Variable),
+            // (What an argument passed by reference refers to: "output.position.x = ...".)
+            (HDeref { Pointer: HArg x }, HDeref { Pointer: HArg y }) => x.Index == y.Index,
             (HArg x, HArg y) => x.Index == y.Index,
             (HField x, HField y) => ReferenceEquals(x.Field, y.Field) && (x.Object == null ? y.Object == null : y.Object != null && Same(x.Object, y.Object)),
             _ => false,
@@ -423,6 +425,9 @@ public static class AccessorFolding
                 parts.Add((part, value));
                 end++;
             }
+            // (Nothing to rewrite: rewritten all the same, the statement would come again after what was put before it,
+            // and again.)
+            if (parts.Count == 0) return false;
             var fieldsOf = partsType.Definition?.Fields.Where(x => !x.IsStatic).ToList() ?? [];
             bool whole = fieldsOf.Count != 0 && fieldsOf.All(x => parts.Count(p => ReferenceEquals(p.Part.Field, x)) == 1);
             HVar copy = method.NewLocal(partsType, "p");

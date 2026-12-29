@@ -364,6 +364,7 @@ public sealed class HMethod
 
     public HVar NewLocal(TypeSig type, string prefix = "v")
     {
+        if (Locals.Count >= Rewind.Analysis.Ir.Runaway.MostLocals) throw new Rewind.Analysis.Ir.Runaway($"more than {Rewind.Analysis.Ir.Runaway.MostLocals} variables");
         var v = new HVar { Index = Locals.Count, Type = type };
         v.Name = prefix + v.Index;
         Locals.Add(v);

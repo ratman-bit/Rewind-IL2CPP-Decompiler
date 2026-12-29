@@ -42,8 +42,19 @@ public static class RecoveryThreads
     /// order. With one thread everything happens here, with one pipeline over the program itself.
     /// <paramref name="recover"/> must not let an exception out.
     /// </summary>
-    public static void Run<T>(ProgramAnalysis program, int count, int threads, Func<MethodPipeline, int, T> recover, Action<int, T> consume)
+    public static void Run<T>(ProgramAnalysis program, int count, int threads, Func<MethodPipeline, int, T> recover, Action<int, T> consume, Func<int, string>? name = null)
     {
+        using MethodCosts? costs = MethodCosts.Start(name);
+        if (costs != null)
+        {
+            Func<MethodPipeline, int, T> plain = recover;
+            recover = (pipeline, i) =>
+            {
+                costs.Begin(i);
+                try { return plain(pipeline, i); }
+                finally { costs.End(); }
+            };
+        }
         if (threads <= 0) threads = Default;
         threads = Math.Min(threads, Math.Max(1, (count + Chunk - 1) / Chunk));
         if (threads <= 1)

@@ -230,6 +230,18 @@ public sealed class HandlerSave
     private HandlerSave() { }
 }
 
+/// <summary>
+/// A method whose recovery grows without end: something is rewritten into what is rewritten again. It is given up -
+/// reported, and left as a stub - before it takes all the memory there is and every other method with it. The limits
+/// are many times what the largest methods seen need (REWIND_MOST_NODES, REWIND_MOST_LOCALS).
+/// </summary>
+public sealed class Runaway(string what) : Exception("the recovery of this method grew without end (" + what + ")")
+{
+    public static readonly int MostNodes = Limit("REWIND_MOST_NODES", 4_000_000), MostLocals = Limit("REWIND_MOST_LOCALS", 200_000);
+
+    private static int Limit(string name, int usual) => int.TryParse(Environment.GetEnvironmentVariable(name), out int asked) && asked > 0 ? asked : usual;
+}
+
 /// <summary>One lifted native function in SSA form.</summary>
 public sealed class Function
 {
@@ -295,8 +307,11 @@ public sealed class Function
     /// <summary>Marks a Param node that stands for a stack slot rather than a register.</summary>
     public const long StackParamBase = 1L << 32;
 
-    public Node NewNode(Op op, VT type, Block? block, params Node[] inputs) =>
-        new() { Id = NextId++, Op = op, Type = type, In = inputs, Block = block };
+    public Node NewNode(Op op, VT type, Block? block, params Node[] inputs)
+    {
+        if (NextId >= Runaway.MostNodes) throw new Runaway($"more than {Runaway.MostNodes} operations");
+        return new() { Id = NextId++, Op = op, Type = type, In = inputs, Block = block };
+    }
 
     public string Dump(Func<Node, string?>? annotate = null)
     {
